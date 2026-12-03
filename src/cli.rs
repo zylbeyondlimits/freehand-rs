@@ -202,6 +202,21 @@ fn validate_overrides(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn apply_cli_overrides(root: &std::path::Path, overrides: &Value) -> Result<()> {
+    let Some(ov) = overrides.as_object().filter(|o| !o.is_empty()) else {
+        return Ok(());
+    };
+    let path = root.join("config.json");
+    let mut raw = crate::fs_util::read_json(&path)?.unwrap_or_else(|| json!({}));
+    if let Some(obj) = raw.as_object_mut() {
+        for (k, v) in ov {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    crate::fs_util::atomic_write_json(&path, &raw)?;
+    Ok(())
+}
+
 async fn select_session(cli: &Cli, task: &str, headless: bool) -> Result<PathBuf> {
     let cwd = std::env::current_dir()?;
     let mut root = if cli.resume.is_some() || cli.continue_session {
@@ -247,6 +262,7 @@ pub async fn run_print(cli: &Cli) -> Result<i32> {
             return Ok(2);
         }
     };
+    apply_cli_overrides(&root, &overrides(cli))?;
     let resumed = cli.resume.is_some() || cli.continue_session;
     let id = root
         .file_name()
@@ -348,6 +364,7 @@ async fn run_interactive(cli: &Cli) -> Result<i32> {
     validate_overrides(cli)?;
     let task = cli.message.clone().unwrap_or_default();
     let root = select_session(cli, &task, false).await?;
+    apply_cli_overrides(&root, &overrides(cli))?;
     let mouse = crate::config::load_settings()
         .get("mouse")
         .and_then(Value::as_bool)

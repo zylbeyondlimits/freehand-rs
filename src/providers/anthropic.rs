@@ -434,6 +434,7 @@ impl Provider for AnthropicProvider {
             let mut blocks: Vec<Value> = Vec::new();
             let mut active: usize = 0;
             let mut jsonbuf = String::new();
+            let mut input_usage: Option<Value> = None;
             let mut usage = None;
             let mut stop = None;
             let mut saw = false;
@@ -452,6 +453,12 @@ impl Provider for AnthropicProvider {
                     let kind = d.get("type").and_then(Value::as_str).unwrap_or("");
                     req.emit(kind, d.clone());
                     match kind {
+                        "message_start" => {
+                            if let Some(u) = d.get("message").and_then(|m| m.get("usage")).cloned()
+                            {
+                                input_usage = Some(u);
+                            }
+                        }
                         "content_block_start" => {
                             active = d
                                 .get("index")
@@ -559,8 +566,16 @@ impl Provider for AnthropicProvider {
             }
             blocks.retain(|b| !b.is_null());
             let mut out = json!({"status":if stop.as_deref()==Some("max_tokens"){"incomplete"}else{"completed"},"content":blocks,"model":req.cfg.get("model").cloned().unwrap_or(Value::Null),"stop_reason":stop});
-            if let Some(u) = usage {
-                out["usage"] = u;
+            if input_usage.is_some() || usage.is_some() {
+                let mut merged = input_usage
+                    .and_then(|u| u.as_object().cloned())
+                    .unwrap_or_default();
+                if let Some(u) = usage.and_then(|u| u.as_object().cloned()) {
+                    for (k, v) in u {
+                        merged.insert(k, v);
+                    }
+                }
+                out["usage"] = Value::Object(merged);
             }
             return Ok(out);
         }

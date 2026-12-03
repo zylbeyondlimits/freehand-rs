@@ -126,6 +126,18 @@ async fn anthropic_stream_collects_tool_input_and_usage() {
             .and_then(Value::as_u64),
         Some(4)
     );
+    assert_eq!(
+        resp.get("usage")
+            .and_then(|u| u.get("input_tokens"))
+            .and_then(Value::as_u64),
+        Some(11)
+    );
+    assert_eq!(
+        resp.get("usage")
+            .and_then(|u| u.get("cache_read_input_tokens"))
+            .and_then(Value::as_u64),
+        Some(2)
+    );
 }
 
 #[test]

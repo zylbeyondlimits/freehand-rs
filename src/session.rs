@@ -416,9 +416,8 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
 }
 
 pub fn trash(root: &Path) -> Result<PathBuf> {
-    if FileLock::try_lock(&root.join(".state/session.lock"))?.is_none() {
-        bail!("session is running and cannot be removed")
-    }
+    let _session_guard = FileLock::try_lock(&root.join(".state/session.lock"))?
+        .ok_or_else(|| anyhow::anyhow!("session is running and cannot be removed"))?;
     let trash = fs_util::freehand_home().join("trash");
     fs::create_dir_all(&trash)?;
     let dest = trash.join(format!(

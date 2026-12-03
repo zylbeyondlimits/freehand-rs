@@ -214,7 +214,7 @@ pub fn services() -> BTreeMap<&'static str, Value> {
 
 pub fn default_config() -> Value {
     json!({
-        "model": "gpt-6-astra",
+        "model": DEFAULT_MODEL,
         "api_base": "https://api.openai.com/v1",
         "provider": RESPONSES,
         "api_key_env": "OPENAI_API_KEY",

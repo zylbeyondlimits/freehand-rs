@@ -602,7 +602,16 @@ pub fn new_config(cwd: &Path, interactive: bool, overrides: &Value) -> Value {
     if interactive {
         cfg.insert("max_turns".into(), Value::Null);
         cfg.insert("reasoning_summary".into(), json!("auto"));
-        cfg.entry("progress_updates").or_insert_with(|| json!(true));
+        let base = cfg.get("api_base").and_then(Value::as_str).unwrap_or("");
+        let local = base.contains("127.0.0.1")
+            || base.contains("localhost")
+            || cfg.get("provider").and_then(Value::as_str) == Some("ollama");
+        if !settings
+            .as_object()
+            .is_some_and(|m| m.contains_key("progress_updates"))
+        {
+            cfg.insert("progress_updates".into(), json!(!local));
+        }
     }
     cfg.insert("gateway".into(), gw.clone().unwrap_or(Value::Null));
     cfg.insert(

@@ -529,6 +529,9 @@ fn apply_picker_choice(
             }
             match crate::session::rewind_conversation(root, &target.message_id) {
                 Ok(text) => {
+                    if !target.restore_files {
+                        let _ = crate::snapshots::truncate_from(root, &target.commit);
+                    }
                     input.text = text.clone();
                     input.cursor = input.text.len();
                     input.history_pos = None;

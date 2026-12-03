@@ -504,6 +504,20 @@ pub fn entries(root: &Path) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+pub fn truncate_from(root: &Path, commit: &str) -> Result<()> {
+    let file = root.join("snapshots.json");
+    if let Some(mut entries) = fs_util::read_json(&file)?
+        && let Some(arr) = entries.as_array_mut()
+        && let Some(pos) = arr
+            .iter()
+            .position(|e| e.get("commit").and_then(Value::as_str) == Some(commit))
+    {
+        arr.truncate(pos);
+        fs_util::atomic_write_json(&file, &entries)?;
+    }
+    Ok(())
+}
+
 pub fn finish_for(root: &Path) -> Result<()> {
     let cfg = crate::session::load_config(root)?;
     let workdir = cfg

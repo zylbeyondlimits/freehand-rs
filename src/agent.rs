@@ -180,11 +180,25 @@ impl Agent {
             .provider
             .user(&[json!({"type":"input_text","text":text})]);
         self.transcript.items.push(item);
+        self.mark_user_accepted();
     }
 
     pub fn append_user_parts(&mut self, parts: Vec<Value>) {
         let item = self.provider.user(&parts);
         self.transcript.items.push(item);
+        self.mark_user_accepted();
+    }
+
+    fn mark_user_accepted(&self) {
+        // An accepted user message is a rollback boundary even before the next provider turn completes.
+        let value = Transcript::serialize(&self.transcript.items);
+        if let Ok(raw) = serde_json::to_vec_pretty(&value) {
+            let _ = fs_util::atomic_write_bytes(
+                &self.root.join(".state/transcript.last_good.json"),
+                &raw,
+                None,
+            );
+        }
     }
 
     pub fn queue_note(&mut self, text: impl Into<String>) {
@@ -308,6 +322,86 @@ impl Agent {
         } else {
             Vec::new()
         }
+    }
+
+    async fn maybe_compact(&mut self) -> Result<()> {
+        let resolved = compaction::settings(&self.config);
+        if resolved.get("enabled").and_then(Value::as_bool) != Some(true) {
+            return Ok(());
+        }
+        let Some(limit) = compaction::threshold(&self.config, &resolved) else {
+            return Ok(());
+        };
+        let estimate = compaction::estimate(&json!(self.transcript.items));
+        if estimate < limit {
+            return Ok(());
+        }
+        let keep = resolved
+            .get("keep_recent_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(20_000);
+        let split = compaction::choose_split(&self.transcript.items, keep);
+        if split == 0 || split >= self.transcript.items.len() {
+            return Ok(());
+        }
+        let prefix_items = self.transcript.items[..split].to_vec();
+        let prompt_text = compaction::prompt(&prefix_items, "", false);
+        let user = self
+            .provider
+            .user(&[json!({"type":"input_text","text":prompt_text})]);
+        let mut cfg = self.config.clone();
+        cfg["stream"] = json!(false);
+        cfg["compaction"] = json!({"enabled":false});
+        let (token, credential_kind) = self.credential()?;
+        let req = ProviderRequest {
+            cfg,
+            items: vec![user],
+            prompt: compaction::SYSTEM.to_string(),
+            tools: vec![],
+            session_id: format!(
+                "{}-compact",
+                self.root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("session")
+            ),
+            token,
+            credential_kind,
+            cancel: self.cancel.clone(),
+            stream_tx: None,
+            request_tx: None,
+            request_ends: vec![],
+            steer_inbox: None,
+            steerable_interface: false,
+        };
+        match self.provider.send(req).await {
+            Ok(resp) => {
+                let (_, _, summary) = self.provider.digest(&resp, false);
+                if summary.trim().is_empty() {
+                    return Ok(());
+                }
+                let suffix = self.transcript.items[split..].to_vec();
+                self.transcript.items = suffix;
+                let wrapped = format!(
+                    "{}{}{}",
+                    compaction::PREFIX,
+                    summary.trim(),
+                    compaction::SUFFIX
+                );
+                self.provider.add_note(&mut self.transcript.items, &wrapped);
+                // Move the summary before the retained suffix rather than after it.
+                let note = self.transcript.items.pop().unwrap();
+                self.transcript.items.insert(0, note);
+                self.emit(json!({"type":"compaction","before_tokens":estimate,"kept_items":self.transcript.items.len()}));
+                let _ = self.transcript.save(true);
+            }
+            Err(e) => {
+                self.queue_note(format!(
+                    "[harness] compaction failed and the full context was retained: {e}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     async fn send_once(&mut self) -> std::result::Result<Value, ProviderError> {
@@ -584,6 +678,7 @@ impl Agent {
                 self.flush_notes();
                 // Deliver interactive steering only between model calls. Mid-turn WebSocket steering is handled by the provider.
                 self.turn+=1;
+                self.maybe_compact().await?;
                 let tail_start=self.transcript.items.len();
                 let resp=self.send_with_recovery().await?;
                 if let Some(chain)=resp.get("_chain_usage").and_then(Value::as_array){for u in chain {self.account_usage(u);}}

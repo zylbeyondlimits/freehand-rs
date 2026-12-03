@@ -144,6 +144,149 @@ pub trait Provider: Send + Sync {
     async fn send(&self, req: ProviderRequest) -> std::result::Result<Value, ProviderError>;
 }
 
+fn sanitize_tool_id(id: &str) -> String {
+    let valid: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    if !valid.is_empty() && valid.len() <= 64 {
+        return valid;
+    }
+    format!("toolu_{}", &crate::fs_util::sha256_hex(id.as_bytes())[..32])
+}
+
+/// Convert provider-native Responses items to Anthropic messages. Unknown reasoning-only items are dropped;
+/// encrypted reasoning is intentionally not representable in Anthropic's signed-thinking format.
+pub fn responses_to_anthropic(items: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for it in items {
+        match it.get("type").and_then(Value::as_str) {
+            Some("reasoning") => continue,
+            Some("function_call") => {
+                let input: Value = serde_json::from_str(
+                    it.get("arguments").and_then(Value::as_str).unwrap_or("{}"),
+                )
+                .unwrap_or_else(|_| json!({}));
+                out.push(json!({"role":"assistant","content":[{"type":"tool_use","id":sanitize_tool_id(it.get("call_id").and_then(Value::as_str).unwrap_or("")),"name":it.get("name").cloned().unwrap_or(Value::Null),"input":input}]}));
+            }
+            Some("function_call_output") => {
+                out.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":sanitize_tool_id(it.get("call_id").and_then(Value::as_str).unwrap_or("")),"content":it.get("output").cloned().unwrap_or(Value::Null)}]}));
+            }
+            _ => {
+                let role = it.get("role").and_then(Value::as_str).unwrap_or("user");
+                let content = it.get("content").cloned().unwrap_or(Value::Null);
+                let blocks = if let Some(arr) = content.as_array() {
+                    arr.iter().filter_map(|p| match p.get("type").and_then(Value::as_str) {
+                        Some("input_text") | Some("output_text") | Some("text") => Some(json!({"type":"text","text":p.get("text").cloned().unwrap_or(Value::Null)})),
+                        Some("input_image") => {
+                            let url = p.get("image_url").and_then(Value::as_str).unwrap_or("");
+                            data_url(url).map(|(media, data)| json!({"type":"image","source":{"type":"base64","media_type":media,"data":data}}))
+                        }
+                        _ => None,
+                    }).collect::<Vec<_>>()
+                } else {
+                    vec![json!({"type":"text","text":content.as_str().unwrap_or("")})]
+                };
+                if !blocks.is_empty() {
+                    out.push(json!({"role":role,"content":blocks}));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn anthropic_to_responses(items: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for it in items {
+        if it.get("role").and_then(Value::as_str) == Some("assistant") {
+            for b in it
+                .get("content")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+            {
+                match b.get("type").and_then(Value::as_str) {
+                    Some("text") => out.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":b.get("text").cloned().unwrap_or(Value::Null)}]})),
+                    Some("tool_use") => out.push(json!({"type":"function_call","call_id":b.get("id").cloned().unwrap_or(Value::Null),"name":b.get("name").cloned().unwrap_or(Value::Null),"arguments":serde_json::to_string(b.get("input").unwrap_or(&json!({}))).unwrap_or_else(|_|"{}".into())})),
+                    _ => {}
+                }
+            }
+        } else {
+            let mut results = Vec::new();
+            let mut other = Vec::new();
+            for b in it
+                .get("content")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+            {
+                if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                    results.push(b);
+                } else {
+                    other.push(b);
+                }
+            }
+            for b in results {
+                out.push(json!({"type":"function_call_output","call_id":b.get("tool_use_id").cloned().unwrap_or(Value::Null),"output":b.get("content").cloned().unwrap_or(Value::Null)}));
+            }
+            if !other.is_empty() {
+                let parts = other.into_iter().filter_map(|b| match b.get("type").and_then(Value::as_str) {
+                    Some("text") => Some(json!({"type":"input_text","text":b.get("text").cloned().unwrap_or(Value::Null)})),
+                    Some("image") => {
+                        let source = b.get("source")?;
+                        let media = source.get("media_type").and_then(Value::as_str)?;
+                        let data = source.get("data").and_then(Value::as_str)?;
+                        Some(json!({"type":"input_image","image_url":format!("data:{media};base64,{data}")}))
+                    }
+                    _ => None,
+                }).collect::<Vec<_>>();
+                if !parts.is_empty() {
+                    out.push(json!({"type":"message","role":"user","content":parts}));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn responses_to_chat(items: &[Value]) -> Vec<Value> {
+    chat::to_chat(items, true, false, false)
+}
+
+pub fn chat_to_responses(items: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for it in items {
+        match it.get("role").and_then(Value::as_str) {
+            Some("assistant") => {
+                let content = it.get("content").cloned().unwrap_or(Value::Null);
+                if !plain(&content).is_empty() { out.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":plain(&content)}]})); }
+                if let Some(calls) = it.get("tool_calls").and_then(Value::as_array) {
+                    for c in calls {
+                        out.push(json!({"type":"function_call","call_id":c.get("id").cloned().unwrap_or(Value::Null),"name":c.get("function").and_then(|f|f.get("name")).cloned().unwrap_or(Value::Null),"arguments":c.get("function").and_then(|f|f.get("arguments")).and_then(Value::as_str).unwrap_or("{}")}));
+                    }
+                }
+            }
+            Some("tool") => out.push(json!({"type":"function_call_output","call_id":it.get("tool_call_id").cloned().unwrap_or(Value::Null),"output":it.get("content").cloned().unwrap_or(Value::Null)})),
+            Some("user") | Some("system") | Some("developer") => {
+                let content = it.get("content").cloned().unwrap_or(Value::Null);
+                let parts = if let Some(arr) = content.as_array() {
+                    arr.iter().filter_map(|p| match p.get("type").and_then(Value::as_str) {
+                        Some("text") => Some(json!({"type":"input_text","text":p.get("text").cloned().unwrap_or(Value::Null)})),
+                        Some("image_url") => Some(json!({"type":"input_image","image_url":p.get("image_url").and_then(|u|u.get("url")).cloned().unwrap_or(Value::Null)})),
+                        _ => None,
+                    }).collect::<Vec<_>>()
+                } else { vec![json!({"type":"input_text","text":content.as_str().unwrap_or("")})] };
+                let role = if it.get("role").and_then(Value::as_str) == Some("system") { "developer" } else { "user" };
+                out.push(json!({"type":"message","role":role,"content":parts}));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 pub fn get(name: Option<&str>) -> Box<dyn Provider> {
     match name.unwrap_or(RESPONSES) {
         ANTHROPIC => Box::new(anthropic::AnthropicProvider),

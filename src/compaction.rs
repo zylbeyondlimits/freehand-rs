@@ -302,6 +302,33 @@ pub fn serialize(items: &[Value]) -> String {
     lines.join("\n\n")
 }
 
+/// Choose a conservative split point. Splitting only at genuine user-message boundaries prevents a compaction
+/// boundary from separating a provider-native tool call from its result.
+pub fn choose_split(items: &[Value], keep_recent_tokens: u64) -> usize {
+    if items.len() < 2 {
+        return 0;
+    }
+    let mut candidates: Vec<usize> = (1..items.len())
+        .filter(|&i| user_start(&items[i]))
+        .collect();
+    candidates.push(items.len());
+    for &i in candidates.iter().rev() {
+        if i >= items.len() {
+            continue;
+        }
+        if estimate(&json!(items[i..])) <= keep_recent_tokens {
+            return i;
+        }
+    }
+    // If even the final user turn exceeds the budget, use the latest boundary anyway; correctness of tool pairing
+    // matters more than exact budget adherence.
+    candidates
+        .into_iter()
+        .rev()
+        .find(|&i| i < items.len())
+        .unwrap_or(items.len() / 2)
+}
+
 pub fn prompt(items: &[Value], previous: &str, split: bool) -> String {
     let mut out = format!("<conversation>\n{}\n</conversation>\n\n", serialize(items));
     if !previous.is_empty() {

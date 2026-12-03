@@ -105,7 +105,14 @@ pub fn create(cwd: &Path, task: &str, interactive: bool, overrides: &Value) -> R
     fs_util::atomic_write_text(&root.join("task.md"), &task_text)?;
     let provider = crate::providers::get(cfg.get("provider").and_then(Value::as_str));
     let first = provider.user(&[json!({"type":"input_text","text":task_text})]);
-    fs_util::atomic_write_json(&root.join("transcript.json"), &json!({"items":[first]}))?;
+    let initial_transcript = json!({"items":[first]});
+    let initial_raw =
+        fs_util::atomic_write_json(&root.join("transcript.json"), &initial_transcript)?;
+    fs_util::atomic_write_bytes(
+        &root.join(".state/transcript.last_good.json"),
+        &initial_raw,
+        None,
+    )?;
     fs_util::atomic_write_json(&root.join("messages.json"), &json!([]))?;
     fs_util::atomic_write_text(&root.join("log/journal.jsonl"), "")?;
     let info = json!({"id":id,"cwd":fs_util::canonicalize(cwd).to_string_lossy(),"project":cwd.file_name().and_then(|n|n.to_str()).unwrap_or(""),"created":chrono::Utc::now().to_rfc3339(),"interactive":interactive,"title":first_user_text(task),"preview":first_user_text(task)});

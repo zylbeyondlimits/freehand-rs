@@ -1,24 +1,30 @@
-use ratatui::style::Color;
+use super::palette::{self, Palette};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThemeKind {
-    Dark,
-    Light,
+/// Never block on OSC replies: COLORFGBG and the macOS appearance default are enough for a
+/// first paint. `/theme auto|dark|light` repaints live from the same entry points.
+pub fn detect_nonblocking() -> Palette {
+    let setting = crate::config::load_settings()
+        .get("theme")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    forza(&setting)
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Theme {
-    pub kind: ThemeKind,
-    pub foreground: Color,
-    pub background: Color,
-    pub accent: Color,
-    pub muted: Color,
+pub fn forza(setting: &Option<String>) -> Palette {
+    match setting.as_deref() {
+        Some("light") => return palette::light(),
+        Some("dark") => return palette::dark(),
+        _ => {}
+    }
+    if detect_dark() {
+        palette::dark()
+    } else {
+        palette::light()
+    }
 }
 
-pub fn detect_nonblocking() -> Theme {
-    // Never block on OSC replies: COLORFGBG and macOS Terminal defaults are enough for a first paint. A UI may
-    // asynchronously refine this later, but keystrokes are never consumed while probing.
-    let dark = std::env::var("COLORFGBG")
+fn detect_dark() -> bool {
+    std::env::var("COLORFGBG")
         .ok()
         .and_then(|v| v.rsplit(';').next().map(str::to_string))
         .and_then(|v| v.parse::<u8>().ok())
@@ -39,22 +45,5 @@ pub fn detect_nonblocking() -> Theme {
                         .eq_ignore_ascii_case("dark")
                 })
         })
-        .unwrap_or(true);
-    if dark {
-        Theme {
-            kind: ThemeKind::Dark,
-            foreground: Color::White,
-            background: Color::Black,
-            accent: Color::Cyan,
-            muted: Color::DarkGray,
-        }
-    } else {
-        Theme {
-            kind: ThemeKind::Light,
-            foreground: Color::Black,
-            background: Color::White,
-            accent: Color::Blue,
-            muted: Color::Gray,
-        }
-    }
+        .unwrap_or(true)
 }

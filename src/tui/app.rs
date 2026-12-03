@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -437,7 +437,7 @@ fn picker_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
     }
 }
 
-fn render_picker(f: &mut ratatui::Frame<'_>, active: &ActivePicker) {
+fn render_picker(f: &mut ratatui::Frame<'_>, active: &ActivePicker, _pal: &super::palette::Palette) {
     let popup = picker_area(f.area());
     f.render_widget(Clear, popup);
     let picker = &active.picker;
@@ -768,6 +768,112 @@ fn open_editor_text(path: &Path, initial: &str) -> Result<String> {
     Ok(std::fs::read_to_string(path).unwrap_or_default())
 }
 
+
+/// Truncate a single line to at most `width` terminal cells.
+pub fn layout_fit(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut cells = 0usize;
+    for ch in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cells + w > width {
+            break;
+        }
+        cells += w;
+        out.push(ch);
+    }
+    out
+}
+
+/// The inline dropdown rows for what is typed: slash commands for `/…`, files for `@…`.
+fn inline_menu(text: &str, files: &[PathBuf], max: usize) -> Vec<(String, String)> {
+    if let Some(q) = text.strip_prefix('/') {
+        if q.contains(' ') || q.contains('\n') {
+            return Vec::new();
+        }
+        let q = q.to_ascii_lowercase();
+        return crate::commands::MENU
+            .iter()
+            .filter(|(n, d)| q.is_empty() || n.to_ascii_lowercase().contains(&q) || d.to_ascii_lowercase().contains(&q))
+            .take(max * 2)
+            .map(|(n, d)| (format!("/{n}"), d.to_string()))
+            .collect();
+    }
+    if let Some(at) = text.rfind('@') {
+        let q = &text[at + 1..];
+        if q.contains(' ') || q.contains('\n') || (at > 0 && !text[..at].ends_with(|c: char| c.is_whitespace())) {
+            // only a standalone @token at the end is a mention query — but typing at start counts too
+            if at > 0 {
+                return Vec::new();
+            }
+        }
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let ql = q.to_ascii_lowercase();
+        return files
+            .iter()
+            .filter(|f| f.to_string_lossy().to_ascii_lowercase().contains(&ql))
+            .take(max * 2)
+            .map(|f| (f.to_string_lossy().into_owned(), String::new()))
+            .collect();
+    }
+    Vec::new()
+}
+
+/// The shortcut cheatsheet in as many columns as fit, matching tui.py's `?` overlay.
+fn layout_help(width: u16) -> Vec<Line<'static>> {
+    const SHORTCUTS: [(&str, &str); 18] = [
+        ("/", "commands"), ("@", "mention a file"), ("!", "shell command"),
+        ("enter", "send"), ("alt+enter", "new line"), ("↑ ↓", "history"),
+        ("ctrl+r", "search history"), ("ctrl+g", "edit in $EDITOR"), ("alt+p", "switch model"),
+        ("esc", "stop the model"), ("esc esc", "rewind, or clear"), ("ctrl+o", "command output"),
+        ("ctrl+v", "paste an image"), ("pgup pgdn", "scroll"), ("ctrl+f", "search"),
+        ("alt+↑ ↓", "your messages"), ("ctrl+l", "redraw"), ("ctrl+d", "quit"),
+    ];
+    let key_w = SHORTCUTS.iter().map(|(k, _)| k.len()).max().unwrap_or(0) + 1;
+    let what_w = SHORTCUTS.iter().map(|(_, w)| w.len()).max().unwrap_or(0) + 1;
+    let cols = ((width as usize - 1) / (2 + key_w + what_w)).clamp(1, 3);
+    let rows = SHORTCUTS.len().div_ceil(cols);
+    let dim = ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray);
+    let mut out = Vec::new();
+    for r in 0..rows.min(7) {
+        let mut spans = Vec::new();
+        for c in 0..cols {
+            let i = c * rows + r;
+            if i < SHORTCUTS.len() {
+                let (key, what) = SHORTCUTS[i];
+                spans.push(Span::styled(format!("  {key:<key_w$}"), ratatui::style::Style::default().fg(ratatui::style::Color::Cyan)));
+                spans.push(Span::styled(format!("{what:<what_w$}"), dim));
+            }
+        }
+        out.push(Line::from(spans));
+    }
+    out
+}
+
+/// Up to `n` lines of a running tool's bounded output tail for the activity area.
+fn live_tail_lines(latest_tool: &Option<(PathBuf, String)>, n: usize) -> Vec<String> {
+    let Some((path, _)) = latest_tool else {
+        return Vec::new();
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    use std::io::{Read, Seek, SeekFrom};
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut file = file;
+    let start = len.saturating_sub(4096);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = String::new();
+    if file.read_to_string(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let lines: Vec<String> = buf.lines().map(str::to_string).collect();
+    lines[lines.len().saturating_sub(n)..].to_vec()
+}
+
 pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     install_panic_hook();
     let _session_guard = crate::session::lock(root)
@@ -807,14 +913,48 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let (tx, mut rx): (_, UnboundedReceiver<AgentMsg>) = unbounded_channel();
     let steer_inbox: crate::providers::SteerInbox = Arc::new(Mutex::new(VecDeque::new()));
     let mut status = "ready".to_string();
-    scroll.push(Line::from(
-        "Freehand — type a message. /help lists commands; Ctrl-C or Esc cancels a running turn.",
-    ));
+    {
+        let cfg = crate::session::load_config(root).unwrap_or_else(|_| json!({}));
+        let model = cfg.get("model").and_then(Value::as_str).unwrap_or("");
+        let effort = cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("");
+        let provider = cfg.get("provider").and_then(Value::as_str).unwrap_or("");
+        let mut about = format!("{model} · {effort}");
+        if provider != "openai-responses" && !provider.is_empty() {
+            about.push_str(&format!(" · {provider}"));
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let home = std::env::var("HOME").unwrap_or_default();
+        let cwd_s = cwd.to_string_lossy().to_string();
+        let where_ = if !home.is_empty() && cwd_s.starts_with(&home) {
+            format!("~{}", &cwd_s[home.len()..])
+        } else {
+            cwd_s
+        };
+        let dim_style = ratatui::style::Style::default().fg(theme.color("dim"));
+        let lines = vec![
+            vec![Span::styled(about, dim_style)],
+            vec![Span::styled(where_, dim_style)],
+        ];
+        let width = guard.terminal.size().map(|s| s.width).unwrap_or(80);
+        for line in super::brand::banner(&theme, env!("CARGO_PKG_VERSION"), lines, width) {
+            scroll.push(line);
+        }
+    }
+    scroll.push(Line::from(""));
     if crate::session::trust(&workdir).is_none() {
-        scroll.push(Line::from(format!(
-            "project guidance files (AGENTS.md/CLAUDE.md) in {} are not trusted yet — /trust on enables them for this folder, /trust off keeps them out",
-            workdir.display()
-        )));
+        scroll.push(Line::from(vec![
+            Span::styled(
+                " ⚠ ",
+                ratatui::style::Style::default().fg(theme.color("warn")),
+            ),
+            Span::styled(
+                format!(
+                    "project guidance files in {} are not trusted yet — /trust on enables them for this folder, /trust off keeps them out",
+                    workdir.display()
+                ),
+                ratatui::style::Style::default().fg(theme.color("dim")),
+            ),
+        ]));
     }
     let mut current_root = root.to_path_buf();
     let mut mouse_enabled = mouse;
@@ -828,6 +968,13 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut title_spawned = false;
     let mut show_tools = true;
     let mut latest_tool: Option<(PathBuf, String)> = None;
+    let mut latest_tool_t0: Option<Instant> = None;
+    let mut turn_t0: Option<Instant> = None;
+    let mut stream_chars: usize = 0;
+    let mut menu_open = true;
+    let mut menu_index: usize = 0;
+    let mut help_open = false;
+    let mut edit_flash: Option<(String, Instant)> = None;
     let mut stream_text = String::new();
     let mut stream_reasoning = String::new();
     let mut tail_view: Option<ToolTail> = None;
@@ -864,66 +1011,352 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     }
     loop {
         guard.terminal.draw(|f| {
+            use ratatui::style::{Modifier, Style};
+            let pal = &theme;
+            let dim = Style::default().fg(pal.color("dim"));
+            let rule_style = Style::default().fg(pal.color("rule"));
+            let accent = Style::default().fg(pal.color("accent"));
+            let width = f.area().width;
+            let shell_mode = input.text.starts_with('!');
+            let rule_color = if shell_mode { Style::default().fg(pal.color("shell")) } else { rule_style };
+
+            // ---- input rows: wrap the text (and embedded newlines) to the inner width, 1..=8 rows
+            let inner_w = (width as usize).saturating_sub(2).max(1);
+            let mut input_rows: Vec<String> = Vec::new();
+            for logical in input.text.split('\n') {
+                if logical.is_empty() {
+                    input_rows.push(String::new());
+                    continue;
+                }
+                let mut rest = logical;
+                while !rest.is_empty() {
+                    let mut used = 0usize;
+                    let mut byte_at = rest.len();
+                    let mut cells = 0usize;
+                    for (i, ch) in rest.char_indices() {
+                        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                        if cells + w > inner_w {
+                            byte_at = i;
+                            break;
+                        }
+                        cells += w;
+                        used = i + ch.len_utf8();
+                        byte_at = used;
+                    }
+                    if rest.len() <= byte_at {
+                        input_rows.push(rest.to_string());
+                        break;
+                    }
+                    input_rows.push(rest[..byte_at].to_string());
+                    rest = &rest[byte_at..];
+                }
+            }
+            if input_rows.is_empty() {
+                input_rows.push(String::new());
+            }
+            let input_height = input_rows.len().clamp(1, 8) as u16;
+
+            // ---- inline suggestion menu state (typing / or @query on an empty prefix)
+            let menu_rows = inline_menu(&input.text, &files, 8);
+            let menu_visible = menu_open && !menu_rows.is_empty() && active_picker.is_none();
+            let menu_height = if menu_visible { menu_rows.len().min(8) as u16 + u16::from(menu_rows.len() > 8) } else { 0 };
+            let help_visible = help_open && !menu_visible;
+            let help_height = if help_visible { 7 } else { 0 };
+
+            // ---- activity area rows while busy
+            let busy = running;
+            let tail_lines: Vec<String> = if busy { live_tail_lines(&latest_tool, 4) } else { Vec::new() };
+            let queued_count = steer_inbox.lock().map(|q| q.len()).unwrap_or(0);
+            let mut activity_height = 0u16;
+            if busy {
+                activity_height = 2; // connector + status line
+                if latest_tool.is_some() {
+                    activity_height += 1 + tail_lines.len() as u16;
+                }
+                activity_height += queued_count.min(3) as u16;
+            }
+            if edit_flash.is_some() {
+                activity_height += 1;
+            }
+
+            let constraints = [
+                Constraint::Min(1),
+                Constraint::Length(activity_height),
+                Constraint::Length(1),
+                Constraint::Length(input_height),
+                Constraint::Length(1),
+                Constraint::Length(if menu_visible { menu_height } else if help_visible { help_height } else { 1 }),
+            ];
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Min(1),
-                    Constraint::Length(3),
-                    Constraint::Length(1),
-                ])
+                .constraints(constraints)
                 .split(f.area());
-            let width = chunks[0].width.saturating_sub(1) as usize;
+
+            // ---- (a) scrollback canvas, borderless
+            let sw = chunks[0].width.saturating_sub(1) as usize;
             let reserved = usize::from(scroll.scroll > 0);
             let height = (chunks[0].height as usize).saturating_sub(reserved);
-            let visible = scroll.visible_lines(width, height);
-            let content_area = ratatui::layout::Rect {
-                height: height as u16,
-                ..chunks[0]
-            };
-            let p = Paragraph::new(visible)
-                .block(Block::default().borders(Borders::NONE))
-                .wrap(Wrap { trim: false });
+            let visible = scroll.visible_lines(sw, height);
+            let content_area = ratatui::layout::Rect { height: height as u16, ..chunks[0] };
+            let p = Paragraph::new(visible).wrap(Wrap { trim: false });
             f.render_widget(p, content_area);
             if scroll.scroll > 0 {
-                let indicator_area = ratatui::layout::Rect {
-                    y: chunks[0].y + height as u16,
-                    height: 1,
-                    ..chunks[0]
-                };
-                let indicator = Paragraph::new(format!("↑ {} more lines", scroll.scroll))
-                    .style(ratatui::style::Style::default().fg(theme.muted));
+                let indicator_area = ratatui::layout::Rect { y: chunks[0].y + height as u16, height: 1, ..chunks[0] };
+                let indicator = Paragraph::new(format!("↑ {} more lines", scroll.scroll)).style(dim);
                 f.render_widget(indicator, indicator_area);
             }
-            let inp = Paragraph::new(input.text.as_str())
-                .block(Block::default().borders(Borders::ALL).title("message"));
-            f.render_widget(inp, chunks[1]);
-            let st = Paragraph::new(status.as_str())
-                .style(ratatui::style::Style::default().fg(theme.muted));
-            f.render_widget(st, chunks[2]);
-            if let Some(view) = tail_view.as_mut() {
-                view.refresh();
-                let area = f.area();
-                let width = (area.width * 4 / 5).max(30).min(area.width);
-                let height = (area.height * 3 / 5).max(8).min(area.height);
-                let popup = ratatui::layout::Rect {
-                    x: (area.width.saturating_sub(width)) / 2,
-                    y: (area.height.saturating_sub(height)) / 2,
-                    width,
-                    height,
+
+            // ---- (b) activity / working area
+            if busy || edit_flash.is_some() {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs_f64();
+                let mut lines: Vec<Line> = Vec::new();
+                if busy {
+                    lines.push(Line::from(Span::styled(" ┆", rule_style)));
+                    let pulse = 0.5 + 0.5 * (now * 2.0 * std::f64::consts::PI / super::palette::BREATH).sin();
+                    let dot_color = super::palette::tint(&pal.dim, &pal.accent, 0.35 + 0.65 * pulse, 0.0);
+                    let dot_rgb = {
+                        let r = u8::from_str_radix(&dot_color[1..3], 16).unwrap_or(0);
+                        let g = u8::from_str_radix(&dot_color[3..5], 16).unwrap_or(0);
+                        let b = u8::from_str_radix(&dot_color[5..7], 16).unwrap_or(0);
+                        ratatui::style::Color::Rgb(r, g, b)
+                    };
+                    let doing = if !stream_reasoning.is_empty() {
+                        "Thinking"
+                    } else if latest_tool.is_some() {
+                        "Running"
+                    } else {
+                        "Writing"
+                    };
+                    let shimmer = super::palette::shimmer(doing.len() + 1, now, pal);
+                    let mut status_spans = vec![Span::styled(
+                        " ● ",
+                        Style::default().fg(dot_rgb),
+                    )];
+                    for (i, ch) in format!("{doing}…").chars().enumerate() {
+                        let hex = &shimmer[i.min(shimmer.len() - 1)];
+                        let r = u8::from_str_radix(&hex[1..3], 16).unwrap_or(0);
+                        let g = u8::from_str_radix(&hex[3..5], 16).unwrap_or(0);
+                        let b = u8::from_str_radix(&hex[5..7], 16).unwrap_or(0);
+                        status_spans.push(Span::styled(
+                            ch.to_string(),
+                            Style::default().fg(ratatui::style::Color::Rgb(r, g, b)),
+                        ));
+                    }
+                    let mut parts = Vec::new();
+                    if let Some(t0) = turn_t0 {
+                        parts.push(super::palette::duration(t0.elapsed().as_secs_f64()));
+                    }
+                    let tokens = stream_chars / 4;
+                    if tokens > 0 {
+                        parts.push(format!("↓ {} tokens", super::palette::kfmt(tokens as u64).to_lowercase()));
+                    }
+                    parts.push("esc to interrupt".to_string());
+                    status_spans.push(Span::styled(format!("  {}", parts.join(" · ")), dim));
+                    lines.push(Line::from(status_spans));
+                    if let Some((_, ref command)) = latest_tool {
+                        let first = command.lines().next().unwrap_or("");
+                        let clock = latest_tool_t0.map(|t| format!(" · {}", super::palette::duration(t.elapsed().as_secs_f64()))).unwrap_or_default();
+                        lines.push(Line::from(vec![
+                            Span::styled("│  ", rule_style),
+                            Span::styled("$ ", Style::default().fg(pal.color("shell"))),
+                            Span::raw(layout_fit(first, (width as usize).saturating_sub(8 + clock.len()).max(12))),
+                            Span::styled(clock, dim),
+                        ]));
+                        for line in &tail_lines {
+                            lines.push(Line::from(vec![
+                                Span::styled("│    ", rule_style),
+                                Span::styled(layout_fit(line, (width as usize).saturating_sub(8).max(12)), dim),
+                            ]));
+                        }
+                    }
+                    if let Ok(q) = steer_inbox.lock() {
+                        for (n, (text, _)) in q.iter().take(3).enumerate() {
+                            let firstline = text.lines().next().unwrap_or("");
+                            let note = if n + 1 == q.len().min(3) { " · at the next step · ↑ takes it back" } else { " · at the next step" };
+                            lines.push(Line::from(vec![
+                                Span::styled("│  ", rule_style),
+                                Span::styled("↳ ", accent),
+                                Span::styled(format!("{}{note}", layout_fit(firstline, (width as usize).saturating_sub(8 + note.len()).max(12))), dim),
+                            ]));
+                        }
+                    }
+                }
+                if let Some((ref note, _)) = edit_flash {
+                    lines.push(Line::from(vec![
+                        Span::styled(" ◆ ", Style::default().fg(pal.color("text"))),
+                        Span::styled(note.clone(), Style::default().fg(pal.color("text")).add_modifier(Modifier::BOLD)),
+                    ]));
+                }
+                let area = chunks[1];
+                let para = Paragraph::new(lines);
+                f.render_widget(para, area);
+            }
+
+            // ---- (c) hairline rules + input
+            let top_rule = Paragraph::new("─".repeat(width as usize)).style(rule_color);
+            f.render_widget(top_rule, chunks[2]);
+            let prompt = if input.text.starts_with("!!") {
+                ("!! ", Style::default().fg(pal.color("shell")).add_modifier(Modifier::BOLD))
+            } else if input.text.starts_with('!') {
+                ("! ", Style::default().fg(pal.color("shell")).add_modifier(Modifier::BOLD))
+            } else {
+                ("❯ ", dim)
+            };
+            let mut input_lines: Vec<Line> = Vec::new();
+            for (i, row) in input_rows.iter().take(8).enumerate() {
+                let mut spans = Vec::new();
+                if i == 0 {
+                    spans.push(Span::styled(prompt.0, prompt.1));
+                } else {
+                    spans.push(Span::raw("  "));
+                }
+                if input.text.is_empty() && i == 0 {
+                    spans.push(Span::styled("Ask anything · / commands · @ files", dim));
+                } else {
+                    spans.push(Span::raw(row.clone()));
+                }
+                input_lines.push(Line::from(spans));
+            }
+            let input_para = Paragraph::new(input_lines);
+            f.render_widget(input_para, chunks[3]);
+            let bottom_rule = Paragraph::new("─".repeat(width as usize)).style(rule_color);
+            f.render_widget(bottom_rule, chunks[4]);
+
+            // ---- (d) bottom slot: menu, help, or footer
+            if menu_visible {
+                let mut lines: Vec<Line> = Vec::new();
+                let sel = menu_index.min(menu_rows.len().saturating_sub(1));
+                let label_w = menu_rows.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0).min(36) + 3;
+                for (i, (label, desc)) in menu_rows.iter().take(8).enumerate() {
+                    let selected = i == sel;
+                    let mark = if selected { " ❯ " } else { "   " };
+                    let mut spans = vec![Span::styled(mark, if selected { accent } else { Style::default() })];
+                    let label_style = if selected {
+                        Style::default().fg(pal.color("accent")).add_modifier(Modifier::BOLD).bg(pal.color("band"))
+                    } else {
+                        Style::default()
+                    };
+                    let padded = format!("{label:<width$}", width = label_w);
+                    spans.push(Span::styled(padded, label_style));
+                    if selected {
+                        spans.push(Span::styled(desc.clone(), Style::default().fg(pal.color("accent")).bg(pal.color("band"))));
+                        let used = label_w + 3 + desc.chars().count();
+                        if (width as usize) > used {
+                            spans.push(Span::styled(" ".repeat(width as usize - used), Style::default().bg(pal.color("band"))));
+                        }
+                    } else {
+                        spans.push(Span::styled(desc.clone(), dim));
+                    }
+                    lines.push(Line::from(spans));
+                }
+                if menu_rows.len() > 8 {
+                    lines.push(Line::from(Span::styled(format!("   {} of {} · ↑↓ for more", sel + 1, menu_rows.len()), dim)));
+                }
+                f.render_widget(Paragraph::new(lines), chunks[5]);
+            } else if help_visible {
+                let keys = layout_help(width);
+                f.render_widget(Paragraph::new(keys), chunks[5]);
+            } else {
+                // exact footer: model + hint left, context bar + cost right
+                let cfg = crate::session::load_config(&current_root).unwrap_or_else(|_| json!({}));
+                let model = cfg.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+                let effort = cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("");
+                let meta = crate::fs_util::read_json(&current_root.join(".state/meta.json")).ok().flatten().unwrap_or_else(|| json!({}));
+                let cost = meta.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
+                let last_ctx = meta.get("last_context_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let window = cfg.get("context_window").and_then(Value::as_u64)
+                    .or_else(|| crate::config::context_window(&model));
+                let level = match (window, last_ctx) {
+                    (Some(w), used) if w > 0 && used > 0 => Some((used as f64 / w as f64).min(1.0)),
+                    _ => None,
                 };
-                f.render_widget(Clear, popup);
-                let title = format!("$ {} — live tail (Ctrl-O collapses)", view.command);
-                let body = Paragraph::new(view.cache.as_str())
-                    .block(Block::default().borders(Borders::ALL).title(title))
-                    .wrap(Wrap { trim: false });
-                f.render_widget(body, popup);
+                let hint: Vec<Span> = if input.mode == super::input::InputMode::ViNormal {
+                    vec![
+                        Span::styled("-- NORMAL --", accent),
+                        Span::styled(" · i or a to type", dim),
+                    ]
+                } else if shell_mode {
+                    vec![
+                        Span::styled("! shell", Style::default().fg(pal.color("shell"))),
+                        Span::styled(" · the model sees the output · !! keeps it private", dim),
+                    ]
+                } else if busy {
+                    vec![Span::styled("enter queues a message", dim)]
+                } else {
+                    vec![Span::styled("? for shortcuts", dim)]
+                };
+                let mut left = vec![Span::styled(format!("  {model} · {effort}"), dim), Span::raw("   ")];
+                left.extend(hint);
+                let left_w: usize = left.iter().map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref())).sum();
+                // right side: "context " + bar + pct + cost
+                let cost_s = if cost >= 0.01 { format!("${cost:.2}") } else { String::new() };
+                let mut bar_n = super::palette::bar_width(width);
+                let label = "context ";
+                let fixed = label.len() + 5 + cost_s.len() + 2;
+                if left_w + fixed + bar_n + 2 > width as usize {
+                    bar_n = (width as usize).saturating_sub(left_w + fixed + 2).min(bar_n);
+                }
+                let mut right: Vec<Span> = Vec::new();
+                if let Some(lv) = level {
+                    if bar_n >= 8 {
+                        right.push(Span::styled(label, dim));
+                        for cell in super::palette::bar(lv * 100.0, bar_n, pal) {
+                            let r = u8::from_str_radix(&cell.fg[1..3], 16).unwrap_or(0);
+                            let g = u8::from_str_radix(&cell.fg[3..5], 16).unwrap_or(0);
+                            let b = u8::from_str_radix(&cell.fg[5..7], 16).unwrap_or(0);
+                            right.push(Span::styled(cell.ch.to_string(), Style::default().fg(ratatui::style::Color::Rgb(r, g, b))));
+                        }
+                        right.push(Span::styled(format!(" {:>3}%", (lv * 100.0).round() as u64), dim));
+                    } else {
+                        right.push(Span::styled(format!("{}% context", (lv * 100.0).round() as u64), dim));
+                    }
+                }
+                if !cost_s.is_empty() {
+                    right.push(Span::styled(format!("   {cost_s}"), dim));
+                }
+                right.push(Span::raw("  "));
+                let right_w: usize = right.iter().map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref())).sum();
+                let gap = (width as usize).saturating_sub(left_w + right_w);
+                let mut footer = left;
+                footer.push(Span::raw(" ".repeat(gap)));
+                footer.extend(right);
+                f.render_widget(Paragraph::new(Line::from(footer)), chunks[5]);
             }
+
+            // ctrl+o inline expansion overlay is gone; picker stays modal-free styling below
             if let Some(picker) = active_picker.as_ref() {
-                render_picker(f, picker);
+                render_picker(f, picker, pal);
             }
+            // cursor: real wrapped row & column, accounting for the prompt and wide chars
             let before_cursor = &input.text[..input.cursor.min(input.text.len())];
-            let x = chunks[1].x + 1 + unicode_width::UnicodeWidthStr::width(before_cursor) as u16;
-            f.set_cursor_position((x.min(chunks[1].right().saturating_sub(1)), chunks[1].y + 1));
+            let mut row = 0usize;
+            let mut col = 0usize;
+            let mut consumed = 0usize;
+            'outer: for logical in before_cursor.split('\n') {
+                let mut cells = 0usize;
+                for ch in logical.chars() {
+                    let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if cells + w > inner_w {
+                        row += 1;
+                        cells = 0;
+                    }
+                    cells += w;
+                    consumed += 1;
+                }
+                col = cells;
+                if consumed >= before_cursor.chars().count() {
+                    break 'outer;
+                }
+                row += 1;
+                col = 0;
+                consumed += 1; // the newline itself
+            }
+            let cursor_x = chunks[3].x + 2 + col as u16;
+            let cursor_y = chunks[3].y + row.min(7) as u16;
+            f.set_cursor_position((cursor_x.min(chunks[3].right().saturating_sub(1)), cursor_y));
         })?;
         tokio::select! {
             Some(Ok(ev)) = next_event(&mut events) => {

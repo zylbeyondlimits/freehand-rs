@@ -364,29 +364,8 @@ pub async fn run_print(cli: &Cli) -> Result<i32> {
     }
 }
 
-fn ask_trust_once() {
-    let Ok(cwd) = std::env::current_dir() else {
-        return;
-    };
-    if crate::session::trust(&cwd).is_some() {
-        return;
-    }
-    eprint!(
-        "Freehand can read project guidance files (AGENTS.md/CLAUDE.md) in {}. Trust this folder? [y/N] ",
-        cwd.display()
-    );
-    use std::io::Write;
-    let _ = std::io::stderr().flush();
-    let mut answer = String::new();
-    if std::io::stdin().read_line(&mut answer).is_ok() {
-        let yes = matches!(answer.trim(), "y" | "Y" | "yes");
-        let _ = crate::session::set_trust(&cwd, yes);
-    }
-}
-
 async fn run_interactive(cli: &Cli) -> Result<i32> {
     validate_overrides(cli)?;
-    ask_trust_once();
     let task = cli.message.clone().unwrap_or_default();
     let root = select_session(cli, &task, false).await?;
     apply_cli_overrides(&root, &overrides(cli))?;

@@ -769,6 +769,12 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     scroll.push(Line::from(
         "Freehand — type a message. /help lists commands; Ctrl-C or Esc cancels a running turn.",
     ));
+    if crate::session::trust(&workdir).is_none() {
+        scroll.push(Line::from(format!(
+            "project guidance files (AGENTS.md/CLAUDE.md) in {} are not trusted yet — /trust on enables them for this folder, /trust off keeps them out",
+            workdir.display()
+        )));
+    }
     let mut current_root = root.to_path_buf();
     let mut mouse_enabled = mouse;
     let mut attachments: HashMap<String, Value> = HashMap::new();
@@ -1513,6 +1519,30 @@ async fn handle_command(
             } else {
                 "vim input off".into()
             };
+        }
+        "/trust" => {
+            let cwd = crate::session::load_config(root)
+                .ok()
+                .and_then(|c| c.get("workdir").and_then(Value::as_str).map(str::to_string))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            match args.as_str() {
+                "on" | "yes" => {
+                    let _ = crate::session::set_trust(&cwd, true);
+                    *status = "folder trusted — project files load in new sessions".into();
+                }
+                "off" | "no" => {
+                    let _ = crate::session::set_trust(&cwd, false);
+                    *status = "folder untrusted".into();
+                }
+                _ => {
+                    *status = match crate::session::trust(&cwd) {
+                        Some(true) => "this folder is trusted".into(),
+                        Some(false) => "this folder is untrusted".into(),
+                        None => "undecided — /trust on or /trust off".into(),
+                    };
+                }
+            }
         }
         "/mouse" => {
             let on = if args == "on" {

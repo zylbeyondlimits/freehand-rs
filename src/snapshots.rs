@@ -126,8 +126,14 @@ impl Snapshots {
     }
 
     fn write_index(&self) -> Result<()> {
-        self.ensure()?;
         let _guard = crate::fs_util::FileLock::lock(&self.repo.join("freehand.lock"))?;
+        self.write_index_inner()
+    }
+
+    // The caller must hold freehand.lock; flock is per open-file-description, so a second
+    // lock inside one process would deadlock against the caller's own.
+    fn write_index_inner(&self) -> Result<()> {
+        self.ensure()?;
         let mut args = vec![
             "--git-dir".into(),
             self.repo.to_string_lossy().into_owned(),
@@ -159,7 +165,8 @@ impl Snapshots {
         Ok(())
     }
     fn commit_current(&self, label: &str) -> Result<Option<String>> {
-        self.write_index()?;
+        let _guard = crate::fs_util::FileLock::lock(&self.repo.join("freehand.lock"))?;
+        self.write_index_inner()?;
         let tree = Command::new("git")
             .args(["--git-dir", &self.repo.to_string_lossy(), "write-tree"])
             .output()?;

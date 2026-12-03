@@ -500,6 +500,13 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                                 tokio::spawn(run_turn(r, prompt, tx2, c, inbox, vec![], true));
                                             } else if let Ok(mut q) = steer_inbox.lock() { q.push_back((prompt, vec![])); }
                                         }
+                                    } else if let Some(cmd) = text.strip_prefix("!!") {
+                                        scroll.push(Line::from(format!("[running in background] !{}", cmd.trim())));
+                                        let root2 = root.to_path_buf(); let tx_bg = tx.clone(); let cmd = cmd.to_string();
+                                        tokio::spawn(async move {
+                                            let out = run_bang(&cmd, &root2).await;
+                                            let _ = tx_bg.send(AgentMsg::Notice(format!("!{cmd} finished\n{out}")));
+                                        });
                                     } else if let Some(cmd) = text.strip_prefix('!') {
                                         let out = run_bang(cmd, root).await;
                                         scroll.push(Line::from(out));
@@ -750,14 +757,12 @@ async fn run_bang(cmd: &str, root: &Path) -> String {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     let env = std::env::vars().collect();
-    match crate::bash::execute(
-        cmd,
-        120,
-        &cwd,
-        &std::env::temp_dir().join("freehand-bang.out"),
-        env,
-        None,
-    ) {
+    let output_path = std::env::temp_dir().join(format!(
+        "freehand-bang-{}-{}.out",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    match crate::bash::execute(cmd, 120, &cwd, &output_path, env, None) {
         Ok(o) => format!("{}[exit {}]", o.output, o.exit_code),
         Err(e) => format!("[shell error] {e}"),
     }

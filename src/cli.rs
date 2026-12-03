@@ -277,7 +277,11 @@ pub async fn run_print(cli: &Cli) -> Result<i32> {
     }
     let cfg = crate::session::load_config(&root)?;
     if let Some(problem) = crate::config::credentials_problem(&cfg) {
-        let _ = std::fs::remove_dir_all(&root);
+        // Only sessions created by this invocation may be cleaned up; deleting a
+        // resumed session would destroy the person's existing conversation.
+        if !resumed {
+            let _ = std::fs::remove_dir_all(&root);
+        }
         if cli.json {
             println!(
                 "{}",
@@ -379,20 +383,7 @@ async fn cmd_login(service: Option<String>, key: Option<String>, new_account: bo
         let env = match service.as_str() {
             "anthropic" => "ANTHROPIC_API_KEY",
             "openai" => "OPENAI_API_KEY",
-            s => match s {
-                "openrouter" => "OPENROUTER_API_KEY",
-                "gemini" => "GEMINI_API_KEY",
-                "deepseek" => "DEEPSEEK_API_KEY",
-                "kimi" | "kimi-cn" => "MOONSHOT_API_KEY",
-                "qwen" | "qwen-cn" => "DASHSCOPE_API_KEY",
-                "zai" => "ZAI_API_KEY",
-                "zhipu" => "ZHIPU_API_KEY",
-                "minimax" | "minimax-cn" => "MINIMAX_API_KEY",
-                "xai" => "XAI_API_KEY",
-                "groq" => "GROQ_API_KEY",
-                "mistral" => "MISTRAL_API_KEY",
-                _ => "OPENAI_API_KEY",
-            },
+            s => service_env(s),
         };
         crate::auth::Store::default().save_api_key(env, &key)?;
         println!("saved API key for {service} in ~/.freehand/auth.json (mode 0600)");
@@ -428,11 +419,30 @@ async fn cmd_login(service: Option<String>, key: Option<String>, new_account: bo
     Ok(2)
 }
 
+fn service_env(service: &str) -> &'static str {
+    match service {
+        "anthropic" => "ANTHROPIC_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
+        "gemini" => "GEMINI_API_KEY",
+        "deepseek" => "DEEPSEEK_API_KEY",
+        "kimi" | "kimi-cn" => "MOONSHOT_API_KEY",
+        "qwen" | "qwen-cn" => "DASHSCOPE_API_KEY",
+        "zai" => "ZAI_API_KEY",
+        "zhipu" => "ZHIPU_API_KEY",
+        "minimax" | "minimax-cn" => "MINIMAX_API_KEY",
+        "xai" => "XAI_API_KEY",
+        "groq" => "GROQ_API_KEY",
+        "mistral" => "MISTRAL_API_KEY",
+        _ => "OPENAI_API_KEY",
+    }
+}
+
 async fn cmd_logout(service: Option<String>) -> Result<i32> {
     let store = crate::auth::Store::default();
     if service.is_none() {
-        let _lock = store.lock()?;
+        // auth::logout() acquires the same lock internally; holding it here would deadlock.
         let revoked = crate::auth::logout().await.unwrap_or(false);
+        let _lock = store.lock()?;
         store.write(&json!({"active":null,"accounts":{},"api_keys":{}}))?;
         println!(
             "removed Freehand credentials{}",
@@ -445,12 +455,7 @@ async fn cmd_logout(service: Option<String>) -> Result<i32> {
         return Ok(0);
     }
     let s = service.unwrap();
-    let env = if s == "anthropic" {
-        "ANTHROPIC_API_KEY"
-    } else {
-        "OPENAI_API_KEY"
-    };
-    store.remove_api_key(env)?;
+    store.remove_api_key(service_env(&s))?;
     println!("removed API key for {s}");
     Ok(0)
 }

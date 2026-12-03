@@ -45,12 +45,31 @@ pub struct Usage {
 }
 
 pub fn canonical_usage(usage: &Value) -> Usage {
-    let input = usage
+    // Anthropic reports input_tokens as the UNCACHED portion only; the canonical total
+    // input is input_tokens + cache_read_input_tokens + cache_creation_input_tokens.
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let raw_input = usage
         .get("input_tokens")
         .or_else(|| usage.get("prompt_tokens"))
         .and_then(Value::as_u64)
         .or_else(|| usage.get("input_tokens").and_then(Value::as_u64))
         .unwrap_or(0);
+    let input = if cache_read > 0
+        || cache_creation > 0
+        || usage.get("cache_read_input_tokens").is_some()
+        || usage.get("cache_creation_input_tokens").is_some()
+    {
+        raw_input + cache_read + cache_creation
+    } else {
+        raw_input
+    };
     let cached = usage
         .get("input_tokens_details")
         .and_then(|d| d.get("cached_tokens"))

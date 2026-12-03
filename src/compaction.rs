@@ -278,10 +278,14 @@ pub fn serialize(items: &[Value]) -> String {
                     })
                     .unwrap_or_default();
                 if output.len() > 2000 {
+                    let mut end = 2000;
+                    while end > 0 && !output.is_char_boundary(end) {
+                        end -= 1;
+                    }
                     output = format!(
                         "{}\n[... {} more characters truncated]",
-                        &output[..2000],
-                        output.len() - 2000
+                        &output[..end],
+                        output.len() - end
                     );
                 }
                 lines.push("[Tool result]: ".to_string() + &output);
@@ -321,12 +325,13 @@ pub fn choose_split(items: &[Value], keep_recent_tokens: u64) -> usize {
         }
     }
     // If even the final user turn exceeds the budget, use the latest boundary anyway; correctness of tool pairing
-    // matters more than exact budget adherence.
+    // matters more than exact budget adherence. With no genuine user boundary at all there is no safe split
+    // point: every mid-list position could separate a tool call from its result, so compaction is skipped.
     candidates
         .into_iter()
         .rev()
         .find(|&i| i < items.len())
-        .unwrap_or(items.len() / 2)
+        .unwrap_or(0)
 }
 
 pub fn prompt(items: &[Value], previous: &str, split: bool) -> String {

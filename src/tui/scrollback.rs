@@ -130,7 +130,7 @@ impl Scrollback {
         let width = width.max(1);
         let mut remaining_skip = self.scroll;
         let mut needed = height;
-        let mut pieces: Vec<(usize, usize, Vec<Line<'static>>)> = Vec::new();
+        let mut pieces: Vec<(usize, usize, usize, Vec<Line<'static>>)> = Vec::new();
         for index in (0..self.blocks.len()).rev() {
             let block = self.blocks[index].clone();
             let lines = self.render_block(&block, width);
@@ -141,22 +141,17 @@ impl Scrollback {
             }
             let end = len - remaining_skip;
             remaining_skip = 0;
-            if needed >= end {
-                pieces.push((index, end, lines));
-                needed -= end;
-            } else {
-                pieces.push((index, needed, lines));
-                needed = 0;
-            }
+            let take = needed.min(end);
+            pieces.push((index, end, take, lines));
+            needed -= take;
             if needed == 0 {
                 break;
             }
         }
         self.scroll = self.scroll.saturating_sub(remaining_skip);
         let mut out = Vec::new();
-        for (_, take, lines) in pieces.into_iter().rev() {
-            let start = lines.len().saturating_sub(take);
-            out.extend(lines[start..].iter().cloned());
+        for (_, end, take, lines) in pieces.into_iter().rev() {
+            out.extend(lines[end - take..end].iter().cloned());
         }
         out.truncate(height);
         out

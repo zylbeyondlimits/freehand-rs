@@ -25,7 +25,7 @@ const NO_ADAPTIVE_THINKING: &[&str] = &[
 ];
 
 fn adaptive(model: &str) -> bool {
-    let low = model.to_ascii_lowercase();
+    let low = crate::config::base_model(model).to_ascii_lowercase();
     low.starts_with("claude-") && !NO_ADAPTIVE_THINKING.iter().any(|x| low.starts_with(x))
 }
 
@@ -182,19 +182,23 @@ impl AnthropicProvider {
         }
         let points = Self::cache_points(&req.request_ends, &messages);
         let messages = Self::mark_cache_points(&messages, &points);
+        let adapt = adaptive(model);
         let mut body = json!({
             "model": model,
             "max_tokens": cfg.get("max_output_tokens").and_then(Value::as_u64).unwrap_or_else(||max_tokens(model)),
             "system": req.prompt,
             "messages": messages,
-            "tools": [],
             "cache_control": {"type":"ephemeral"},
             "stream": cfg.get("stream").and_then(Value::as_bool).unwrap_or(true),
         });
         if !req.tools.is_empty() {
             let mut tools = Vec::new();
             for t in &req.tools {
-                let mut x = json!({"name":t.get("name").cloned().unwrap_or(Value::Null),"description":t.get("description").cloned().unwrap_or(Value::Null),"input_schema":t.get("parameters").cloned().unwrap_or_else(||json!({"type":"object","properties":{}})),"eager_input_streaming":true});
+                let mut x = json!({"name":t.get("name").cloned().unwrap_or(Value::Null),"description":t.get("description").cloned().unwrap_or(Value::Null),"input_schema":t.get("parameters").cloned().unwrap_or_else(||json!({"type":"object","properties":{}}))});
+                // Eager input streaming is only valid for adaptive-thinking models.
+                if adapt {
+                    x["eager_input_streaming"] = json!(true);
+                }
                 if let Some(obj) = x.as_object_mut() {
                     obj.retain(|_, v| !v.is_null());
                 }
@@ -205,16 +209,19 @@ impl AnthropicProvider {
                 body["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
             }
         }
-        if adaptive(model) {
-            let effort = cfg
-                .get("reasoning_effort")
-                .and_then(Value::as_str)
-                .unwrap_or("medium");
-            body["thinking"] = json!({"type":"adaptive"});
-            if cfg.get("reasoning_summary").is_some() {
-                body["thinking"]["display"] = json!("summarized");
+        let effort_raw = cfg
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .unwrap_or("medium");
+        let effort_off = matches!(effort_raw, "none" | "off");
+        if adapt {
+            if !effort_off {
+                body["thinking"] = json!({"type":"adaptive"});
+                if cfg.get("reasoning_summary").is_some() {
+                    body["thinking"]["display"] = json!("summarized");
+                }
+                body["output_config"] = json!({"effort":effort_raw});
             }
-            body["output_config"] = json!({"effort":effort});
         } else {
             if let Some(e) = cfg
                 .get("reasoning_effort")
@@ -551,6 +558,12 @@ impl Provider for AnthropicProvider {
                             if let Some(delta) = d.get("delta") {
                                 match delta.get("type").and_then(Value::as_str) {
                                     Some("text_delta") => {
+                                        if let Some(t) = delta.get("text").and_then(Value::as_str) {
+                                            req.emit(
+                                                "response.output_text.delta",
+                                                json!({"delta":t}),
+                                            );
+                                        }
                                         if let Some(t) = delta.get("text").and_then(Value::as_str)
                                             && let Some(b) = blocks.get_mut(active)
                                         {
@@ -562,6 +575,14 @@ impl Provider for AnthropicProvider {
                                         }
                                     }
                                     Some("thinking_delta") => {
+                                        if let Some(t) =
+                                            delta.get("thinking").and_then(Value::as_str)
+                                        {
+                                            req.emit(
+                                                "response.reasoning.delta",
+                                                json!({"delta":t}),
+                                            );
+                                        }
                                         if let Some(t) =
                                             delta.get("thinking").and_then(Value::as_str)
                                             && let Some(b) = blocks.get_mut(active)
@@ -582,11 +603,17 @@ impl Provider for AnthropicProvider {
                                             .unwrap_or(""),
                                     ),
                                     Some("signature_delta") => {
-                                        if let Some(s) =
+                                        if let Some(sig) =
                                             delta.get("signature").and_then(Value::as_str)
                                             && let Some(b) = blocks.get_mut(active)
                                         {
-                                            b["signature"] = json!(s);
+                                            b["signature"] = json!(format!(
+                                                "{}{}",
+                                                b.get("signature")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or(""),
+                                                sig
+                                            ));
                                         }
                                     }
                                     _ => {}
@@ -631,6 +658,26 @@ impl Provider for AnthropicProvider {
                 }
                 if stop.is_some() {
                     break;
+                }
+            }
+            for ev in dec.finish() {
+                if let Some(d) = sse::json_event_data(&ev) {
+                    if let Some(u) = d.get("usage").cloned() {
+                        usage = Some(u);
+                    }
+                    if d.get("type").and_then(Value::as_str) == Some("message_delta")
+                        && let Some(st) = d
+                            .get("delta")
+                            .and_then(|x| x.get("stop_reason"))
+                            .and_then(Value::as_str)
+                    {
+                        stop = Some(st.to_string());
+                    }
+                    if d.get("type").and_then(Value::as_str) == Some("message_stop")
+                        && stop.is_none()
+                    {
+                        stop = Some("end_turn".to_string());
+                    }
                 }
             }
             if !saw || stop.is_none() {

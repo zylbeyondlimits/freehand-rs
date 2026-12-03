@@ -197,7 +197,26 @@ pub fn responses_to_anthropic(items: &[Value]) -> Vec<Value> {
             }
         }
     }
-    out
+    // Anthropic expects parallel tool uses in one assistant message and parallel tool results
+    // in one user message; fold adjacent same-role block messages together.
+    let mut merged: Vec<Value> = Vec::new();
+    for msg in out {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        let mergeable = !role.is_empty() && msg.get("content").and_then(Value::as_array).is_some();
+        if mergeable
+            && let Some(last) = merged.last_mut()
+            && last.get("role").and_then(Value::as_str) == Some(role)
+            && let (Some(a), Some(b)) = (
+                last.get_mut("content").and_then(Value::as_array_mut),
+                msg.get("content").and_then(Value::as_array),
+            )
+        {
+            a.extend(b.iter().cloned());
+            continue;
+        }
+        merged.push(msg);
+    }
+    merged
 }
 
 pub fn anthropic_to_responses(items: &[Value]) -> Vec<Value> {

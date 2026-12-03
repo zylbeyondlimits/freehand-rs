@@ -327,6 +327,46 @@ pub fn context_windows() -> BTreeMap<&'static str, u64> {
     .collect()
 }
 
+fn normalize_model_slug(slug: &str) -> String {
+    // Dotted version numbers are hyphenated in pricing/context tables (claude-opus-5.5 -> claude-opus-5-5).
+    let mut out = String::with_capacity(slug.len());
+    let chars: Vec<char> = slug.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if *c == '.'
+            && i > 0
+            && chars[i - 1].is_ascii_digit()
+            && i + 1 < chars.len()
+            && chars[i + 1].is_ascii_digit()
+        {
+            out.push('-');
+        } else {
+            out.push(*c);
+        }
+    }
+    // Provider-pinned date suffixes (-20250514, -2025-09-29) do not change the model family.
+    let bytes = out.as_bytes();
+    let mut len = bytes.len();
+    for width in [8usize, 10] {
+        if len > width + 1 && bytes[len - width - 1] == b'-' {
+            let tail = &out[len - width..len];
+            let is_date = if width == 8 {
+                tail.chars().all(|c| c.is_ascii_digit())
+            } else {
+                let parts: Vec<&str> = tail.split('-').collect();
+                parts.len() == 3
+                    && parts
+                        .iter()
+                        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+            };
+            if is_date {
+                len -= width + 1;
+                break;
+            }
+        }
+    }
+    out[..len].to_string()
+}
+
 pub fn base_model(model: &str) -> String {
     let name = model.split('@').next().unwrap_or(model);
     let slug = name
@@ -336,7 +376,7 @@ pub fn base_model(model: &str) -> String {
         .split(':')
         .next()
         .unwrap_or(name);
-    let low = slug.to_ascii_lowercase();
+    let low = normalize_model_slug(&slug.to_ascii_lowercase());
     let pricing_keys = crate::meter::pricing_keys();
     if pricing_keys.contains(&low.as_str()) {
         return low;
@@ -361,7 +401,7 @@ pub fn base_model(model: &str) -> String {
             best = Some(key);
         }
     }
-    best.unwrap_or(slug).to_string()
+    best.unwrap_or(low.as_str()).to_string()
 }
 
 pub fn models_cache() -> Value {

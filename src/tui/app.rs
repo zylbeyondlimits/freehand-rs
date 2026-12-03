@@ -1069,21 +1069,21 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 input.cursor = input.text.len();
                                 input.mode = super::input::InputMode::ViInsert;
                             }
-                            (KeyCode::Char('h') | KeyCode::Left, _) if input.mode != super::input::InputMode::Emacs => {
+                            (KeyCode::Char('h'), _) if input.mode == super::input::InputMode::ViNormal => {
                                 input.cursor = input.text[..input.cursor].char_indices().next_back().map(|(i, _)| i).unwrap_or(0);
                             }
-                            (KeyCode::Char('l') | KeyCode::Right, _) if input.mode != super::input::InputMode::Emacs => {
+                            (KeyCode::Char('l'), _) if input.mode == super::input::InputMode::ViNormal => {
                                 if input.cursor < input.text.len() { input.cursor += input.text[input.cursor..].chars().next().map(char::len_utf8).unwrap_or(0); }
                             }
-                            (KeyCode::Char('0') | KeyCode::Home, _) if input.mode != super::input::InputMode::Emacs => input.cursor = 0,
-                            (KeyCode::Char('$') | KeyCode::End, _) if input.mode != super::input::InputMode::Emacs => input.cursor = input.text.len(),
-                            (KeyCode::Char('x'), _) if input.mode != super::input::InputMode::Emacs => {
+                            (KeyCode::Char('0'), _) if input.mode == super::input::InputMode::ViNormal => input.cursor = 0,
+                            (KeyCode::Char('$'), _) if input.mode == super::input::InputMode::ViNormal => input.cursor = input.text.len(),
+                            (KeyCode::Char('x'), _) if input.mode == super::input::InputMode::ViNormal => {
                                 if input.cursor < input.text.len() {
                                     let end = input.cursor + input.text[input.cursor..].chars().next().map(char::len_utf8).unwrap_or(0);
                                     input.text.replace_range(input.cursor..end, "");
                                 }
                             }
-                            (KeyCode::Char(c), _) if input.mode != super::input::InputMode::ViNormal && input.mode != super::input::InputMode::ViVisualBlock => input.insert(c),
+                            (KeyCode::Char(c), m) if input.mode != super::input::InputMode::ViNormal && input.mode != super::input::InputMode::ViVisualBlock && !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) => input.insert(c),
                             (KeyCode::Backspace, _) => { input.backspace(); history_query = None; },
                             (KeyCode::Left, _) => {
                                 input.cursor = input.text[..input.cursor].char_indices().next_back().map(|(i, _)| i).unwrap_or(0);

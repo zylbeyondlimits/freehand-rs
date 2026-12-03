@@ -153,13 +153,20 @@ fn anthropic_wire_body_matches_native_messages_contract() {
             .and_then(Value::as_bool),
         Some(true)
     );
+    // effort "off" disables thinking entirely instead of sending a bogus effort level.
+    assert!(body.get("output_config").is_none());
+    assert!(body.get("thinking").is_none());
+    let mut req_on = req.clone();
+    req_on.cfg["reasoning_effort"] = json!("medium");
+    let body_on = freehand::providers::anthropic::AnthropicProvider::body(&req_on);
     assert_eq!(
-        body.pointer("/output_config/effort")
+        body_on
+            .pointer("/output_config/effort")
             .and_then(Value::as_str),
-        Some("off")
+        Some("medium")
     );
     assert_eq!(
-        body.pointer("/thinking/display").and_then(Value::as_str),
+        body_on.pointer("/thinking/display").and_then(Value::as_str),
         Some("summarized")
     );
     assert_eq!(

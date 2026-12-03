@@ -2,7 +2,8 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 pub fn servers() -> serde_json::Map<String, Value> {
@@ -40,7 +41,7 @@ pub fn expand_env(v: &mut Value) {
 struct StdioClient {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout: Receiver<String>,
     next: u64,
 }
 
@@ -89,30 +90,54 @@ impl StdioClient {
             .spawn()
             .with_context(|| format!("start MCP server {name}"))?;
         let stdin = child.stdin.take().context("MCP stdin")?;
-        let stdout = BufReader::new(child.stdout.take().context("MCP stdout")?);
+        let mut stdout = BufReader::new(child.stdout.take().context("MCP stdout")?);
+        let (tx, rx) = channel::<String>();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match stdout.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(line.trim_end().to_string()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
         Ok(Self {
             child,
             stdin,
-            stdout,
+            stdout: rx,
             next: 1,
         })
     }
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.request_timeout(method, params, Duration::from_secs(30))
+    }
+
+    fn request_timeout(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         let id = self.next;
         self.next += 1;
         let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         serde_json::to_writer(&mut self.stdin, &msg)?;
         self.stdin.write_all(b"\n")?;
         self.stdin.flush()?;
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + timeout;
         loop {
             if Instant::now() > deadline {
                 bail!("MCP request timed out")
             }
-            let mut line = String::new();
-            if self.stdout.read_line(&mut line)? == 0 {
-                bail!("MCP server closed stdout")
-            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let line = match self.stdout.recv_timeout(remaining) {
+                Ok(line) => line,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => bail!("MCP request timed out"),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("MCP server closed stdout")
+                }
+            };
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -165,6 +190,17 @@ pub async fn http_request(
     params: Value,
     id: u64,
 ) -> Result<(Value, Option<String>)> {
+    http_request_timeout(url, headers, method, params, id, Duration::from_secs(30)).await
+}
+
+pub async fn http_request_timeout(
+    url: &str,
+    headers: Value,
+    method: &str,
+    params: Value,
+    id: u64,
+    timeout: Duration,
+) -> Result<(Value, Option<String>)> {
     let client = reqwest::Client::new();
     let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
     let mut req = client
@@ -178,7 +214,9 @@ pub async fn http_request(
             }
         }
     }
-    let resp = req.send().await?;
+    let resp = tokio::time::timeout(timeout, req.send())
+        .await
+        .context("MCP request timed out")??;
     let session = resp
         .headers()
         .get("mcp-session-id")
@@ -197,7 +235,7 @@ pub async fn http_request(
         .eq_ignore_ascii_case("text/event-stream");
     if is_sse {
         use futures_util::StreamExt;
-        let parsed = tokio::time::timeout(Duration::from_secs(30), async {
+        let parsed = tokio::time::timeout(timeout, async {
             let mut dec = crate::providers::sse::SseDecoder::new();
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
@@ -304,12 +342,23 @@ pub fn result_text(result: &Value, media_dir: &std::path::Path) -> Result<String
 }
 
 pub async fn tools(name: &str, tool: Option<&str>) -> Result<Value> {
+    tools_timeout(name, tool, Duration::from_secs(120)).await
+}
+
+pub async fn tools_timeout(name: &str, tool: Option<&str>, timeout: Duration) -> Result<Value> {
     let cfg = server_config(name)?;
     if cfg.get("url").is_some() {
         let url = cfg.get("url").and_then(Value::as_str).unwrap().to_string();
         let headers = cfg.get("headers").cloned().unwrap_or_else(|| json!({}));
-        let (_init, session) =
-            http_request(&url, headers.clone(), "initialize", init_params(), 1).await?;
+        let (_init, session) = http_request_timeout(
+            &url,
+            headers.clone(),
+            "initialize",
+            init_params(),
+            1,
+            timeout,
+        )
+        .await?;
         let mut headers = headers;
         if let Some(sid) = session {
             headers["Mcp-Session-Id"] = json!(sid);
@@ -323,7 +372,9 @@ pub async fn tools(name: &str, tool: Option<&str>) -> Result<Value> {
             } else {
                 json!({"cursor":cursor})
             };
-            let (r, _) = http_request(&url, headers.clone(), "tools/list", params, 2).await?;
+            let (r, _) =
+                http_request_timeout(&url, headers.clone(), "tools/list", params, 2, timeout)
+                    .await?;
             if let Some(arr) = r.get("tools").and_then(Value::as_array) {
                 all.extend(arr.clone())
             }
@@ -332,6 +383,16 @@ pub async fn tools(name: &str, tool: Option<&str>) -> Result<Value> {
                 break;
             }
         }
+        if let Some(t) = tool {
+            return Ok(all
+                .into_iter()
+                .find(|x| x.get("name").and_then(Value::as_str) == Some(t))
+                .unwrap_or_else(|| json!({"error":"tool not found"})));
+        }
+        return Ok(json!(all));
+    }
+    if cfg.get("persistent").and_then(Value::as_bool) == Some(true) {
+        let all = persistent_tools(name, &cfg, timeout)?;
         if let Some(t) = tool {
             return Ok(all
                 .into_iter()
@@ -351,7 +412,7 @@ pub async fn tools(name: &str, tool: Option<&str>) -> Result<Value> {
         } else {
             json!({"cursor":cursor})
         };
-        let r = c.request("tools/list", params)?;
+        let r = c.request_timeout("tools/list", params, timeout)?;
         if let Some(arr) = r.get("tools").and_then(Value::as_array) {
             all.extend(arr.clone())
         }
@@ -370,22 +431,39 @@ pub async fn tools(name: &str, tool: Option<&str>) -> Result<Value> {
 }
 
 pub async fn call(name: &str, tool: &str, args: Value) -> Result<String> {
+    call_timeout(name, tool, args, Duration::from_secs(120)).await
+}
+
+pub async fn call_timeout(
+    name: &str,
+    tool: &str,
+    args: Value,
+    timeout: Duration,
+) -> Result<String> {
     let cfg = server_config(name)?;
     if cfg.get("url").is_some() {
         let url = cfg.get("url").and_then(Value::as_str).unwrap().to_string();
         let headers = cfg.get("headers").cloned().unwrap_or_else(|| json!({}));
-        let (_init, session) =
-            http_request(&url, headers.clone(), "initialize", init_params(), 1).await?;
+        let (_init, session) = http_request_timeout(
+            &url,
+            headers.clone(),
+            "initialize",
+            init_params(),
+            1,
+            timeout,
+        )
+        .await?;
         let mut call_headers = headers.clone();
         if let Some(sid) = &session {
             call_headers["Mcp-Session-Id"] = json!(sid);
         }
-        let (r, _) = http_request(
+        let (r, _) = http_request_timeout(
             &url,
             call_headers,
             "tools/call",
             json!({"name":tool,"arguments":args}),
             2,
+            timeout,
         )
         .await?;
         if let Some(sid) = session {
@@ -403,10 +481,211 @@ pub async fn call(name: &str, tool: &str, args: Value) -> Result<String> {
         let media = std::env::temp_dir().join("freehand-mcp-media");
         return result_text(&r, &media);
     }
+    if cfg.get("persistent").and_then(Value::as_bool) == Some(true) {
+        let r = persistent_call(name, &cfg, tool, args, timeout)?;
+        let media = std::env::temp_dir().join("freehand-mcp-media");
+        return result_text(&r, &media);
+    }
     let mut c = StdioClient::spawn(name, &cfg)?;
     c.request("initialize", init_params())?;
     c.notify("notifications/initialized", json!({}))?;
-    let r = c.request("tools/call", json!({"name":tool,"arguments":args}))?;
+    let r = c.request_timeout("tools/call", json!({"name":tool,"arguments":args}), timeout)?;
     let media = std::env::temp_dir().join("freehand-mcp-media");
     result_text(&r, &media)
+}
+
+fn socket_path(name: &str, spec: &Value) -> Result<std::path::PathBuf> {
+    let mut expanded = spec.clone();
+    expand_env(&mut expanded);
+    let sig = crate::fs_util::sha256_hex(
+        serde_json::to_string(&json!({
+            "command": expanded.get("command").cloned().unwrap_or(Value::Null),
+            "args": expanded.get("args").cloned().unwrap_or_else(|| json!([])),
+            "cwd": expanded.get("cwd").cloned().unwrap_or(Value::Null),
+            "env": expanded.get("env").cloned().unwrap_or_else(|| json!({})),
+        }))?
+        .as_bytes(),
+    );
+    let root = crate::fs_util::freehand_home().join("mcp");
+    crate::fs_util::ensure_private_dir(&root)?;
+    let short: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(20)
+        .collect();
+    let mut path = root.join(format!("{short}-{}.sock", &sig[..12]));
+    if path.to_string_lossy().len() > 96 {
+        path = std::env::temp_dir().join(format!(
+            "fh-mcp-{}-{}.sock",
+            unsafe { libc::getuid() },
+            &sig[..12]
+        ));
+    }
+    Ok(path)
+}
+
+fn sock_call(path: &std::path::Path, payload: Value, timeout: Duration) -> Result<Value> {
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all((serde_json::to_string(&payload)? + "\n").as_bytes())?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let mut raw = String::new();
+    use std::io::Read;
+    stream.read_to_string(&mut raw)?;
+    let data: Value =
+        serde_json::from_str(raw.trim()).context("invalid persistent MCP proxy response")?;
+    if let Some(err) = data.get("error").and_then(Value::as_str) {
+        bail!(err.to_string())
+    }
+    Ok(data)
+}
+
+fn ensure_persistent(name: &str, spec: &Value, timeout: Duration) -> Result<std::path::PathBuf> {
+    let sock = socket_path(name, spec)?;
+    if sock.exists() && sock_call(&sock, json!({"op":"ping"}), Duration::from_secs(2)).is_ok() {
+        return Ok(sock);
+    }
+    let _ = std::fs::remove_file(&sock);
+    let lock_path = sock.with_extension("lock");
+    let _startup_lock = crate::fs_util::FileLock::lock(&lock_path)?;
+    if sock.exists() && sock_call(&sock, json!({"op":"ping"}), Duration::from_secs(2)).is_ok() {
+        return Ok(sock);
+    }
+    let exe = std::env::current_exe().context("locate freehand executable")?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["mcp", "_daemon", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn().context("start persistent MCP daemon")?;
+    let deadline = Instant::now() + timeout.min(Duration::from_secs(15));
+    while Instant::now() < deadline {
+        if sock.exists() && sock_call(&sock, json!({"op":"ping"}), Duration::from_secs(2)).is_ok() {
+            return Ok(sock);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    bail!("the persistent MCP server did not start in time")
+}
+
+fn persistent_tools(name: &str, spec: &Value, timeout: Duration) -> Result<Vec<Value>> {
+    let sock = ensure_persistent(name, spec, timeout)?;
+    Ok(sock_call(&sock, json!({"op":"tools"}), timeout)?
+        .get("tools")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+
+fn persistent_call(
+    name: &str,
+    spec: &Value,
+    tool: &str,
+    args: Value,
+    timeout: Duration,
+) -> Result<Value> {
+    let sock = ensure_persistent(name, spec, timeout)?;
+    Ok(sock_call(
+        &sock,
+        json!({"op":"call","tool":tool,"arguments":args}),
+        timeout,
+    )?
+    .get("result")
+    .cloned()
+    .unwrap_or_else(|| json!({})))
+}
+
+/// Serve one persistent stdio MCP server behind a private Unix socket until idle for five minutes.
+pub fn serve_daemon(name: &str, idle: Duration) -> Result<i32> {
+    use std::os::unix::net::UnixListener;
+    let spec = server_config(name)?;
+    if spec.get("url").is_some() {
+        bail!("persistent MCP daemons are only for stdio servers")
+    }
+    let sock = socket_path(name, &spec)?;
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let mut client = StdioClient::spawn(name, &spec)?;
+    client.request("initialize", init_params())?;
+    client.notify("notifications/initialized", json!({}))?;
+    let deadline_start = Instant::now();
+    let mut last_active = Instant::now();
+    listener.set_nonblocking(true)?;
+    while last_active.elapsed() < idle {
+        match listener.accept() {
+            Ok((mut conn, _)) => {
+                let mut buf = String::new();
+                use std::io::Read;
+                let _ = conn.read_to_string(&mut buf);
+                let reply = match serde_json::from_str::<Value>(buf.trim()) {
+                    Ok(req) => match req.get("op").and_then(Value::as_str) {
+                        Some("ping") => json!({"ok":true}),
+                        Some("tools") => {
+                            let mut cursor = Value::Null;
+                            let mut all = Vec::new();
+                            let mut error = None;
+                            for _ in 0..50 {
+                                let params = if cursor.is_null() { json!({}) } else { json!({"cursor":cursor}) };
+                                match client.request("tools/list", params) {
+                                    Ok(r) => {
+                                        if let Some(arr) = r.get("tools").and_then(Value::as_array) { all.extend(arr.clone()) }
+                                        cursor = r.get("nextCursor").cloned().unwrap_or(Value::Null);
+                                        if cursor.is_null() { break }
+                                    }
+                                    Err(e) => { error = Some(e.to_string()); break }
+                                }
+                            }
+                            if let Some(e) = error { json!({"error":e}) } else { json!({"tools":all}) }
+                        }
+                        Some("call") => match client.request(
+                            "tools/call",
+                            json!({"name":req.get("tool").and_then(Value::as_str).unwrap_or(""),"arguments":req.get("arguments").cloned().unwrap_or_else(||json!({}))}),
+                        ) {
+                            Ok(result) => json!({"result":result}),
+                            Err(e) => json!({"error":e.to_string()}),
+                        },
+                        Some("stop") => {
+                            let _ = conn.write_all(b"{\"ok\":true}\n");
+                            break;
+                        }
+                        _ => json!({"error":"unknown op"}),
+                    },
+                    Err(e) => json!({"error":format!("invalid request: {e}")}),
+                };
+                let _ = conn.write_all((serde_json::to_string(&reply)? + "\n").as_bytes());
+                last_active = Instant::now();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if deadline_start.elapsed() > Duration::from_secs(365 * 86400) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let _ = std::fs::remove_file(&sock);
+    Ok(0)
 }

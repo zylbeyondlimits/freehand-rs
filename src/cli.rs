@@ -78,10 +78,21 @@ pub enum Commands {
     Stats {
         #[arg(long)]
         json: bool,
+        #[arg(long, default_value_t = 7.0)]
+        days: f64,
+        #[arg(long)]
+        by_model: bool,
     },
     Doctor,
-    Gc,
-    Check,
+    Gc {
+        #[arg(long, default_value_t = 30.0)]
+        days: f64,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Check {
+        service: Option<String>,
+    },
     Version,
 }
 
@@ -105,9 +116,16 @@ pub enum McpCmd {
     List,
     Add {
         name: String,
-        command_or_url: String,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        #[arg(long = "env")]
+        env: Vec<String>,
+        #[arg(long)]
+        persistent: bool,
         #[arg(trailing_var_arg = true)]
-        args: Vec<String>,
+        command: Vec<String>,
     },
     Remove {
         name: String,
@@ -115,11 +133,15 @@ pub enum McpCmd {
     Tools {
         server: String,
         tool: Option<String>,
+        #[arg(long, default_value_t = 120.0)]
+        timeout: f64,
     },
     Call {
         server: String,
         tool: String,
-        arguments: String,
+        arguments: Option<String>,
+        #[arg(long, default_value_t = 120.0)]
+        timeout: f64,
     },
     #[command(name = "_daemon", hide = true)]
     Daemon {
@@ -473,7 +495,10 @@ fn cmd_doctor() -> Result<i32> {
     Ok(if bad { 1 } else { 0 })
 }
 
-fn cmd_check() -> Result<i32> {
+fn cmd_check(service: Option<String>) -> Result<i32> {
+    if let Some(service) = service {
+        println!("service preset: {service}");
+    }
     let settings = crate::config::read_settings()?;
     crate::compaction::validate(settings.get("compaction"))?;
     let home = crate::fs_util::freehand_home();
@@ -484,6 +509,145 @@ fn cmd_check() -> Result<i32> {
     }
     println!("ok");
     Ok(0)
+}
+
+async fn list_models_live(provider: Option<String>) -> Result<Vec<(String, String)>> {
+    let settings = crate::config::load_settings();
+    let name = provider
+        .or_else(|| {
+            settings
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| crate::config::RESPONSES.into());
+    let provider_impl = crate::providers::get(Some(&name));
+    let mine = settings
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or(crate::config::RESPONSES)
+        == name;
+    let gateway = settings.get("gateway").cloned().filter(|g| g.is_object());
+    let base = gateway
+        .as_ref()
+        .and_then(|g| g.get("api_base"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            if mine {
+                settings
+                    .get("api_base")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| provider_impl.api_base().to_string());
+    if base.is_empty() {
+        bail!("This provider has no address of its own: set api_base in config.json")
+    }
+    let env = gateway
+        .as_ref()
+        .and_then(|g| g.get("api_key_env"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            if mine {
+                settings
+                    .get("api_key_env")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| provider_impl.api_key_env().to_string());
+    let url = format!("{}/models", base.trim_end_matches('/'));
+    let client = reqwest::Client::new();
+    let mut req = client.get(&url).timeout(std::time::Duration::from_secs(20));
+    let chatgpt = name == crate::config::RESPONSES
+        && gateway.is_none()
+        && base.trim_end_matches('/') == provider_impl.api_base().trim_end_matches('/')
+        && crate::auth::Store::default().has_login();
+    if chatgpt {
+        if let Some(token) = crate::auth::Store::default()
+            .access_token_result(false)
+            .await
+            .ok()
+            .or_else(|| crate::auth::Store::default().access_token())
+        {
+            req = req.bearer_auth(token);
+        }
+    } else if let Some(key) = crate::auth::api_key(&env) {
+        if name == crate::config::ANTHROPIC {
+            req = req
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01");
+        } else {
+            req = req.bearer_auth(key);
+        }
+    }
+    let data: Value = req.send().await?.error_for_status()?.json().await?;
+    let rows = data
+        .get("data")
+        .or_else(|| data.get("models"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for m in rows.iter() {
+        let slug = m
+            .get("id")
+            .or_else(|| m.get("slug"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if slug.is_empty() || !seen.insert(slug.to_string()) {
+            continue;
+        }
+        let display = m
+            .get("name")
+            .or_else(|| m.get("display_name"))
+            .and_then(Value::as_str)
+            .unwrap_or(slug)
+            .to_string();
+        out.push((slug.to_string(), display));
+    }
+    // Cache context metadata for later sessions without discarding entries for other providers.
+    let path = crate::fs_util::freehand_home().join("models.json");
+    let mut cache = crate::fs_util::read_json(&path)?.unwrap_or_else(|| json!({"models":{}}));
+    if cache.get("models").is_none() {
+        cache["models"] = json!({});
+    }
+    for m in rows {
+        let Some(slug) = m
+            .get("id")
+            .or_else(|| m.get("slug"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let mut entry = cache["models"]
+            .get(slug)
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if let Some(v) = m.get("name").or_else(|| m.get("display_name")) {
+            entry["display_name"] = v.clone();
+        }
+        if let Some(v) = m
+            .get("context_window")
+            .or_else(|| m.get("context_length"))
+            .or_else(|| m.get("max_input_tokens"))
+            .or_else(|| m.get("max_model_len"))
+        {
+            entry["context_window"] = v.clone();
+        }
+        cache["models"][slug] = entry;
+    }
+    cache["fetched"] = json!(chrono::Utc::now().timestamp());
+    let _ = crate::fs_util::atomic_write_json(&path, &cache);
+    Ok(out)
 }
 
 async fn cmd_mcp(cmd: McpCmd) -> Result<i32> {
@@ -504,16 +668,40 @@ async fn cmd_mcp(cmd: McpCmd) -> Result<i32> {
         }
         McpCmd::Add {
             name,
-            command_or_url,
-            args,
+            url,
+            headers,
+            env,
+            persistent,
+            command,
         } => {
             let mut settings = crate::config::read_settings()?;
-            let entry = if command_or_url.starts_with("http://")
-                || command_or_url.starts_with("https://")
-            {
-                json!({"url":command_or_url})
+            let entry = if let Some(url) = url {
+                let mut h = serde_json::Map::new();
+                for pair in headers {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        h.insert(k.to_string(), json!(v));
+                    }
+                }
+                json!({"url":url,"headers":Value::Object(h)})
             } else {
-                json!({"command":command_or_url,"args":args})
+                let Some((cmd, args)) = command.split_first() else {
+                    eprintln!("usage: freehand mcp add NAME -- COMMAND [ARGS...] or --url URL");
+                    return Ok(2);
+                };
+                let mut envmap = serde_json::Map::new();
+                for pair in env {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        envmap.insert(k.to_string(), json!(v));
+                    }
+                }
+                let mut entry = json!({"command":cmd,"args":args});
+                if !envmap.is_empty() {
+                    entry["env"] = Value::Object(envmap);
+                }
+                if persistent {
+                    entry["persistent"] = json!(true);
+                }
+                entry
             };
             settings
                 .as_object_mut()
@@ -535,21 +723,47 @@ async fn cmd_mcp(cmd: McpCmd) -> Result<i32> {
             crate::config::write_settings(&settings)?;
             println!("removed MCP server {name}");
         }
-        McpCmd::Tools { server, tool } => {
-            let tools = crate::mcp::tools(&server, tool.as_deref()).await?;
+        McpCmd::Tools {
+            server,
+            tool,
+            timeout,
+        } => {
+            let tools = crate::mcp::tools_timeout(
+                &server,
+                tool.as_deref(),
+                std::time::Duration::from_secs_f64(timeout.max(0.1)),
+            )
+            .await?;
             println!("{}", serde_json::to_string_pretty(&tools)?);
         }
         McpCmd::Call {
             server,
             tool,
             arguments,
+            timeout,
         } => {
-            let args: Value = serde_json::from_str(&arguments).context("arguments must be JSON")?;
-            println!("{}", crate::mcp::call(&server, &tool, args).await?);
+            let text = match arguments.as_deref() {
+                None | Some("-") => {
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s)?;
+                    s
+                }
+                Some(s) => s.to_string(),
+            };
+            let args: Value = serde_json::from_str(&text).context("arguments must be JSON")?;
+            println!(
+                "{}",
+                crate::mcp::call_timeout(
+                    &server,
+                    &tool,
+                    args,
+                    std::time::Duration::from_secs_f64(timeout.max(0.1))
+                )
+                .await?
+            );
         }
-        McpCmd::Daemon { .. } => {
-            eprintln!("the persistent MCP daemon is managed automatically");
-            return Ok(2);
+        McpCmd::Daemon { name } => {
+            return crate::mcp::serve_daemon(&name, std::time::Duration::from_secs(300));
         }
     }
     Ok(0)
@@ -688,16 +902,37 @@ pub async fn run() -> Result<i32> {
             }
             Commands::Models { provider, sync } => {
                 if sync {
-                    println!(
-                        "model catalog sync is not implemented yet; using built-in pricing/context table"
-                    )
+                    return match crate::config::sync_catalog(None).await {
+                        Ok(0) => {
+                            println!("Catalog sync is disabled or returned no entries.");
+                            Ok(0)
+                        }
+                        Ok(n) => {
+                            println!("Synced {n} model entries into ~/.freehand/models.json.");
+                            Ok(0)
+                        }
+                        Err(e) => {
+                            eprintln!("Could not sync model catalog: {e}");
+                            Ok(1)
+                        }
+                    };
                 }
-                let provider_name = provider.unwrap_or_else(|| "all".into());
-                for k in crate::meter::pricing_keys() {
-                    println!("{k}")
+                match list_models_live(provider).await {
+                    Ok(models) => {
+                        for (slug, name) in models {
+                            if slug == name {
+                                println!("{slug}")
+                            } else {
+                                println!("{slug}  ({name})")
+                            }
+                        }
+                        Ok(0)
+                    }
+                    Err(e) => {
+                        eprintln!("Could not list models: {e}");
+                        Ok(1)
+                    }
                 }
-                eprintln!("provider filter: {provider_name}");
-                Ok(0)
             }
             Commands::Sessions { command } => match command {
                 SessionsCmd::List => {
@@ -745,7 +980,12 @@ pub async fn run() -> Result<i32> {
                 Ok(0)
             }
             Commands::Mcp { command } => cmd_mcp(command).await,
-            Commands::Stats { json } => {
+            Commands::Stats {
+                json,
+                days,
+                by_model,
+            } => {
+                let _ = (days, by_model);
                 let r = crate::stats::report();
                 if json {
                     println!("{}", serde_json::to_string_pretty(&r)?)
@@ -755,10 +995,10 @@ pub async fn run() -> Result<i32> {
                 Ok(0)
             }
             Commands::Doctor => cmd_doctor(),
-            Commands::Gc => {
+            Commands::Gc { days, dry_run } => {
                 let trash = crate::fs_util::freehand_home().join("trash");
-                let cutoff =
-                    std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86400);
+                let cutoff = std::time::SystemTime::now()
+                    - std::time::Duration::from_secs((days.max(0.0) * 86400.0) as u64);
                 let mut removed = 0;
                 if let Ok(rd) = std::fs::read_dir(&trash) {
                     for e in rd.flatten() {
@@ -766,15 +1006,20 @@ pub async fn run() -> Result<i32> {
                             .and_then(|m| m.modified())
                             .is_ok_and(|t| t < cutoff)
                         {
-                            let _ = std::fs::remove_dir_all(e.path());
+                            if !dry_run {
+                                let _ = std::fs::remove_dir_all(e.path());
+                            }
                             removed += 1
                         }
                     }
                 }
-                println!("removed {removed} old trash entries");
+                println!(
+                    "{}{removed} old trash entries",
+                    if dry_run { "would remove " } else { "removed " }
+                );
                 Ok(0)
             }
-            Commands::Check => cmd_check(),
+            Commands::Check { service } => cmd_check(service),
             Commands::Version => {
                 println!("freehand {}", crate::VERSION);
                 Ok(0)

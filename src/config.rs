@@ -714,3 +714,105 @@ pub fn validate_effort(value: &str) -> bool {
         "none" | "off" | "low" | "medium" | "high" | "xhigh" | "max"
     )
 }
+
+/// Sync context windows and per-token pricing from a models.dev-style JSON catalog into models.json.
+pub async fn sync_catalog(url: Option<&str>) -> Result<usize> {
+    let settings = load_settings();
+    let target = url
+        .map(str::to_string)
+        .or_else(|| {
+            settings
+                .get("model_catalog_url")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "https://models.dev/api.json".into());
+    if target.is_empty() || target == "null" {
+        return Ok(0);
+    }
+    let raw: Value = reqwest::Client::new()
+        .get(&target)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut updates = serde_json::Map::new();
+    if let Some(providers) = raw.as_object() {
+        for provider in providers.values() {
+            let Some(models) = provider.get("models").and_then(Value::as_object) else {
+                continue;
+            };
+            for (slug, info) in models {
+                let mut entry = serde_json::Map::new();
+                if let Some(name) = info.get("name").and_then(Value::as_str) {
+                    entry.insert("display_name".into(), json!(name));
+                }
+                if let Some(ctx) = info
+                    .get("limit")
+                    .and_then(|l| l.get("context"))
+                    .and_then(Value::as_f64)
+                    && ctx > 0.0
+                {
+                    entry.insert("context_window".into(), json!(ctx as u64));
+                }
+                if let Some(cost) = info.get("cost").and_then(Value::as_object)
+                    && cost.get("input").and_then(Value::as_f64).is_some()
+                    && cost.get("output").and_then(Value::as_f64).is_some()
+                {
+                    let inp = cost.get("input").and_then(Value::as_f64).unwrap_or(0.0) / 1e6;
+                    let out = cost.get("output").and_then(Value::as_f64).unwrap_or(0.0) / 1e6;
+                    let cr = cost
+                        .get("cache_read")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0)
+                        / 1e6;
+                    let cw = cost
+                        .get("cache_write")
+                        .and_then(Value::as_f64)
+                        .map(|v| v / 1e6)
+                        .unwrap_or(inp);
+                    entry.insert(
+                        "pricing".into(),
+                        json!({"input":inp,"cached_input":cr,"cache_write":cw,"output":out}),
+                    );
+                }
+                if !entry.is_empty() {
+                    let bare = slug.rsplit('/').next().unwrap_or(slug);
+                    updates.insert(slug.clone(), Value::Object(entry.clone()));
+                    updates.insert(bare.to_string(), Value::Object(entry));
+                }
+            }
+        }
+    }
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    let _lock = settings_lock()?;
+    let path = crate::fs_util::freehand_home().join("models.json");
+    let mut cache = crate::fs_util::read_json(&path)?.unwrap_or_else(|| json!({"models":{}}));
+    if !cache.is_object() {
+        cache = json!({"models":{}});
+    }
+    if cache.get("models").is_none() {
+        cache["models"] = json!({});
+    }
+    let count = updates.len();
+    for (slug, entry) in updates {
+        let mut merged = cache["models"]
+            .get(&slug)
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if let (Some(dst), Some(src)) = (merged.as_object_mut(), entry.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        cache["models"][slug] = merged;
+    }
+    cache["fetched"] = json!(chrono::Utc::now().timestamp());
+    cache["catalog_synced"] = json!(chrono::Utc::now().timestamp());
+    crate::fs_util::atomic_write_json(&path, &cache)?;
+    Ok(count)
+}

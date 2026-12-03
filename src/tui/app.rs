@@ -220,6 +220,25 @@ struct ActivePicker {
 }
 
 
+
+/// Echo the user's message into the scrollback with Freehand's band highlight and ❯ marker.
+fn push_user_echo(scroll: &mut Scrollback, text: &str, pal: &super::palette::Palette) {
+    use ratatui::style::Style;
+    let band = Style::default().bg(pal.color("band"));
+    let dim = Style::default().fg(pal.color("dim")).bg(pal.color("band"));
+    scroll.push(Line::from(""));
+    for (i, line) in text.lines().enumerate() {
+        let mut spans = Vec::new();
+        if i == 0 {
+            spans.push(Span::styled(" ❯ ", dim));
+        } else {
+            spans.push(Span::styled("   ", band));
+        }
+        spans.push(Span::styled(line.to_string(), band));
+        scroll.push(Line::from(spans));
+    }
+}
+
 /// Fetch live `/v1/models` rows from the configured gateway/provider, in the background.
 fn spawn_live_models(root: &Path) -> tokio::sync::oneshot::Receiver<Vec<(String, String)>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1588,7 +1607,8 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                         if let Some(prompt) = handled.strip_prefix("submit:") {
                                             let prompt = prompt.to_string();
                                             if !running {
-                                                running = true; cancel = CancellationToken::new(); status = "working…".into();
+                                                push_user_echo(&mut scroll, &prompt, &theme);
+                                                running = true; cancel = CancellationToken::new(); turn_t0 = Some(Instant::now()); stream_chars = 0; status = "working…".into();
                                                 let tx2 = tx.clone(); let r = current_root.clone(); let c = cancel.clone(); let inbox = steer_inbox.clone();
                                                 tokio::spawn(run_turn(r, prompt, tx2, c, inbox, vec![], true));
                                             } else if let Ok(mut q) = steer_inbox.lock() { q.push_back((prompt, vec![])); }
@@ -1604,14 +1624,16 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                         let out = run_bang(cmd, root).await;
                                         scroll.push(Line::from(out));
                                     } else if !running {
+                                        push_user_echo(&mut scroll, &text, &theme);
                                         running = true; cancel = CancellationToken::new();
+                                        turn_t0 = Some(Instant::now()); stream_chars = 0;
                                         status = "working…".into();
                                         let tx2 = tx.clone(); let r = current_root.clone(); let c = cancel.clone();
                                         let inbox = steer_inbox.clone();
                                         tokio::spawn(run_turn(r, text, tx2, c, inbox, images, true));
                                     } else {
                                         if let Ok(mut q) = steer_inbox.lock() { q.push_back((text.clone(), images.clone())); }
-                                        scroll.push(Line::from("[steering input queued]"));
+                                        push_user_echo(&mut scroll, &text, &theme);
                                     }
                                 }
                             }

@@ -76,9 +76,9 @@ fn install_panic_hook() {
     }));
 }
 
-fn run_editor_suspended(guard: &mut TerminalGuard, path: &Path) -> Result<()> {
+fn run_editor_suspended(guard: &mut TerminalGuard, path: &Path, initial: &str) -> Result<String> {
     guard.restore();
-    let result = open_editor(path);
+    let result = open_editor_text(path, initial);
     enable_raw_mode()?;
     let mut out = io::stdout();
     execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
@@ -162,27 +162,60 @@ async fn run_turn(
     let _ = tx.send(AgentMsg::Done(r));
 }
 
-fn open_editor(path: &Path) -> Result<()> {
-    let editor = std::env::var("VISUAL")
+fn editor_command(path: &Path, text: &str) -> Vec<String> {
+    let raw = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| {
-            if cfg!(target_os = "macos") {
-                "open -W -t".into()
+            if std::process::Command::new("nano")
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok()
+            {
+                "nano".into()
             } else {
                 "vi".into()
             }
         });
-    let parts = shell_words::split(&editor).unwrap_or_else(|_| vec![editor.clone()]);
+    let mut parts = shell_words::split(&raw).unwrap_or_else(|_| vec![raw]);
+    let lines = text.split('\n').count();
+    let col = text
+        .rsplit('\n')
+        .next()
+        .map(|s| s.chars().count() + 1)
+        .unwrap_or(1);
+    let name = std::path::Path::new(parts.first().map(String::as_str).unwrap_or("vi"))
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vi")
+        .split('.')
+        .next()
+        .unwrap_or("vi")
+        .to_string();
+    if ["vim", "nvim", "gvim", "mvim"].contains(&name.as_str()) {
+        parts.push("+normal! G$".into())
+    } else if ["vi", "nvi", "pico"].contains(&name.as_str()) {
+        parts.push(format!("+{lines}"))
+    } else if ["nano", "rnano"].contains(&name.as_str()) {
+        parts.push(format!("+{lines},{col}"))
+    } else if ["emacs", "emacsclient", "micro"].contains(&name.as_str()) {
+        parts.push(format!("+{lines}:{col}"))
+    }
+    parts.push(path.to_string_lossy().into_owned());
+    parts
+}
+
+fn open_editor_text(path: &Path, initial: &str) -> Result<String> {
+    crate::fs_util::atomic_write_text(path, initial)?;
+    let parts = editor_command(path, initial);
     if let Some((cmd, args)) = parts.split_first() {
-        let status = std::process::Command::new(cmd)
-            .args(args)
-            .arg(path)
-            .status()?;
+        let status = std::process::Command::new(cmd).args(args).status()?;
         if !status.success() {
             anyhow::bail!("editor exited with {status}")
         }
     }
-    Ok(())
+    Ok(std::fs::read_to_string(path).unwrap_or_default())
 }
 
 pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
@@ -298,10 +331,12 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 }
                             }
                             (KeyCode::Char('g'), m) if m.contains(KeyModifiers::CONTROL) => {
-                                let path = current_root.join("transcript.json");
-                                if let Err(e) = run_editor_suspended(&mut guard, &path) {
-                                    status = format!("editor failed: {e}");
+                                let path = std::env::temp_dir().join(format!("freehand-input-{}.txt", std::process::id()));
+                                match run_editor_suspended(&mut guard, &path, &input.text) {
+                                    Ok(text) => { input.text = text.trim_end().to_string(); input.cursor = input.text.len(); }
+                                    Err(e) => status = format!("editor failed: {e}"),
                                 }
+                                let _ = std::fs::remove_file(path);
                             }
                             (KeyCode::Char('v'), m) if m.contains(KeyModifiers::CONTROL) => {
                                 match crate::clipboard::paste_image(4_000_000) {
@@ -528,8 +563,9 @@ async fn handle_command(
         }
         "/context" => {
             let path = root.join("transcript.json");
-            match run_editor_suspended(guard, &path) {
-                Ok(()) => *status = "context edited; the next turn adopts transcript.json".into(),
+            let initial = std::fs::read_to_string(&path).unwrap_or_default();
+            match run_editor_suspended(guard, &path, &initial) {
+                Ok(_) => *status = "context edited; the next turn adopts transcript.json".into(),
                 Err(e) => *status = format!("editor failed: {e}"),
             }
         }

@@ -1010,3 +1010,91 @@ fn credentials_problem_preserves_resumed_sessions() {
         "resumed session must survive credentials errors"
     );
 }
+
+#[test]
+#[serial_test::serial]
+fn model_switch_across_protocols_converts_transcript_and_preserves_effort() {
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("FREEHAND_HOME", home.path().join(".freehand"));
+    }
+    std::fs::create_dir_all(home.path().join(".freehand")).unwrap();
+    // Multi-family gateway: claude -> anthropic protocol, gpt -> responses protocol.
+    std::fs::write(
+        home.path().join(".freehand/config.json"),
+        serde_json::to_string(&json!({"gateway":{"api_base":"http://gw.example/v1"}})).unwrap(),
+    )
+    .unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let root =
+        freehand::session::create(cwd.path(), "switch test", false, &json!({"model":"gpt-5"}))
+            .unwrap();
+    // Seed a responses-format transcript with a tool call/result pair and a reasoning item.
+    let items = json!({"items":[
+        {"role":"user","content":"hello"},
+        {"type":"reasoning","summary":[]},
+        {"type":"function_call","name":"bash","call_id":"c1","arguments":"{}"},
+        {"type":"function_call_output","call_id":"c1","output":"done"}
+    ]});
+    freehand::fs_util::atomic_write_json(&root.join("transcript.json"), &items).unwrap();
+    freehand::fs_util::atomic_write_json(&root.join("transcript.last_good.json"), &items).unwrap();
+    // User explicitly chose low effort (the gpt-5 default here is high).
+    let mut raw: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("config.json")).unwrap()).unwrap();
+    raw["reasoning_effort"] = json!("low");
+    freehand::fs_util::atomic_write_json(&root.join("config.json"), &raw).unwrap();
+
+    let summary = freehand::session::apply_model_switch(&root, "claude-opus-5.5").unwrap();
+    assert!(summary.contains("converted"), "{summary}");
+
+    let cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("config.json")).unwrap()).unwrap();
+    assert_eq!(
+        cfg.get("provider").and_then(Value::as_str),
+        Some("anthropic")
+    );
+    // effort survives the switch because low is meaningful on every protocol
+    assert_eq!(
+        cfg.get("reasoning_effort").and_then(Value::as_str),
+        Some("low")
+    );
+
+    let doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("transcript.json")).unwrap())
+            .unwrap();
+    let arr = doc.get("items").and_then(Value::as_array).unwrap();
+    // reasoning item dropped; tool pair converted to anthropic tool_use/tool_result shape
+    assert!(
+        !serde_json::to_string(arr)
+            .unwrap()
+            .contains("\"reasoning\""),
+        "reasoning dropped"
+    );
+    assert!(
+        arr.iter()
+            .any(|it| serde_json::to_string(it).unwrap().contains("tool_use")),
+        "tool_use present: {}",
+        serde_json::to_string(arr).unwrap()
+    );
+    assert!(
+        arr.iter()
+            .any(|it| serde_json::to_string(it).unwrap().contains("tool_result")),
+        "tool_result present"
+    );
+    assert!(
+        serde_json::to_string(arr)
+            .unwrap()
+            .contains("switched the model"),
+        "harness note appended"
+    );
+    // last_good matches the converted transcript so a later rejection cannot resurrect the old format
+    let good = std::fs::read_to_string(root.join("transcript.last_good.json")).unwrap();
+    assert!(good.contains("tool_use"));
+
+    // Switching back to a responses model re-converts without error.
+    let summary2 = freehand::session::apply_model_switch(&root, "gpt-5").unwrap();
+    assert!(
+        summary2.contains("anthropic -> openai-responses"),
+        "{summary2}"
+    );
+}

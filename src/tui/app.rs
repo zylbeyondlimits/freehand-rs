@@ -460,19 +460,8 @@ fn apply_picker_choice(
     };
     match active.action {
         PickerAction::Model => {
-            let mut raw = crate::fs_util::read_json(&root.join("config.json"))
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| json!({}));
-            let current_merged = crate::session::load_config(root).unwrap_or_else(|_| json!({}));
-            raw["model"] = json!(choice);
-            if let Some(obj) = crate::config::model_changes(&current_merged, &choice).as_object() {
-                for (k, v) in obj {
-                    raw[k.clone()] = v.clone();
-                }
-            }
-            *status = match crate::fs_util::atomic_write_json(&root.join("config.json"), &raw) {
-                Ok(_) => format!("model: {choice}"),
+            *status = match crate::session::apply_model_switch(root, &choice) {
+                Ok(msg) => msg,
                 Err(e) => format!("model change failed: {e}"),
             };
         }
@@ -1422,17 +1411,8 @@ async fn handle_command(
                 let current = raw.get("model").and_then(Value::as_str).unwrap_or("");
                 *active_picker = Some(model_picker(current));
             } else {
-                let current_merged =
-                    crate::session::load_config(root).unwrap_or_else(|_| json!({}));
-                raw["model"] = json!(args);
-                if let Some(obj) = crate::config::model_changes(&current_merged, &args).as_object()
-                {
-                    for (k, v) in obj {
-                        raw[k.clone()] = v.clone();
-                    }
-                }
-                match crate::fs_util::atomic_write_json(&root.join("config.json"), &raw) {
-                    Ok(_) => *status = format!("model: {args}"),
+                match crate::session::apply_model_switch(root, &args) {
+                    Ok(msg) => *status = msg,
                     Err(e) => *status = format!("model change failed: {e}"),
                 }
             }

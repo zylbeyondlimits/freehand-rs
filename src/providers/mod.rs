@@ -161,6 +161,48 @@ fn sanitize_tool_id(id: &str) -> String {
 
 /// Convert provider-native Responses items to Anthropic messages. Unknown reasoning-only items are dropped;
 /// encrypted reasoning is intentionally not representable in Anthropic's signed-thinking format.
+/// Convert transcript items between provider API formats. Reasoning items are dropped on
+/// any cross-protocol move: they only verify for the model that wrote them. Returns None
+/// when either protocol name is unknown.
+pub fn convert(items: &[Value], src: &str, dst: &str) -> Option<Vec<Value>> {
+    fn strip_reasoning(items: Vec<Value>) -> Vec<Value> {
+        items
+            .into_iter()
+            .filter(|it| it.get("type").and_then(Value::as_str) != Some("reasoning"))
+            .map(|mut it| {
+                // Anthropic thinking blocks have no meaning off-protocol either.
+                if let Some(content) = it.get_mut("content").and_then(Value::as_array_mut) {
+                    content.retain(|b| {
+                        let t = b.get("type").and_then(Value::as_str).unwrap_or("");
+                        t != "thinking" && t != "redacted_thinking"
+                    });
+                }
+                it
+            })
+            .collect()
+    }
+    if src == dst {
+        return if matches!(src, RESPONSES | ANTHROPIC | CHAT) {
+            Some(items.to_vec())
+        } else {
+            None
+        };
+    }
+    let to_resp: fn(&[Value]) -> Vec<Value> = match src {
+        RESPONSES => |i| i.to_vec(),
+        ANTHROPIC => anthropic_to_responses,
+        CHAT => chat_to_responses,
+        _ => return None,
+    };
+    let from_resp: fn(&[Value]) -> Vec<Value> = match dst {
+        RESPONSES => |i| i.to_vec(),
+        ANTHROPIC => responses_to_anthropic,
+        CHAT => responses_to_chat,
+        _ => return None,
+    };
+    Some(strip_reasoning(from_resp(&to_resp(items))))
+}
+
 pub fn responses_to_anthropic(items: &[Value]) -> Vec<Value> {
     let mut out = Vec::new();
     for it in items {

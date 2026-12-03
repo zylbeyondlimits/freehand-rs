@@ -85,6 +85,109 @@ pub fn trust(cwd: &Path) -> Option<bool> {
     }
 }
 
+/// Interactive or resume-time model switch: re-route through the gateway for the new model,
+/// convert transcript.json when the provider protocol changes, and preserve an explicitly
+/// chosen reasoning effort unless the new protocol cannot express it. Returns a short
+/// human-readable summary of what changed.
+pub fn apply_model_switch(root: &Path, new_model: &str) -> Result<String> {
+    let path = root.join("config.json");
+    let mut raw = fs_util::read_json(&path)?.unwrap_or_else(|| json!({}));
+    if !raw.is_object() {
+        raw = json!({});
+    }
+    let merged = load_config(root).unwrap_or_else(|_| json!({}));
+    let old_provider = merged
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or(crate::config::RESPONSES)
+        .to_string();
+    let old_model = merged
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    // An effort counts as explicitly chosen when it differs from the old model's default.
+    let old_default_effort = crate::config::model_changes(&merged, &old_model)
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let current_effort = merged
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let explicit_effort = if !current_effort.is_empty() && current_effort != old_default_effort {
+        Some(current_effort)
+    } else {
+        None
+    };
+
+    raw["model"] = json!(new_model);
+    if let Some(obj) = crate::config::model_changes(&merged, new_model).as_object() {
+        for (k, v) in obj {
+            if !v.is_null() {
+                raw[k.clone()] = v.clone();
+            }
+        }
+    }
+    // low/medium/high mean the same thing on every protocol; provider-specific levels
+    // (none/off/minimal/xhigh) do not transfer and fall back to the new model's default.
+    if let Some(effort) = explicit_effort {
+        if matches!(effort.as_str(), "low" | "medium" | "high") {
+            raw["reasoning_effort"] = json!(effort);
+        }
+    }
+
+    // Behind a multi-family gateway the provider and api_base follow the model family.
+    let gateway = merged.get("gateway").cloned().filter(|g| g.is_object());
+    if let Some(gw) = &gateway {
+        if let Some(route) = crate::config::gateway_route(new_model, gw).as_object() {
+            for (k, v) in route {
+                if !v.is_null() {
+                    raw[k.clone()] = v.clone();
+                }
+            }
+        }
+    }
+
+    let new_provider = raw
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or(&old_provider)
+        .to_string();
+    let mut summary = format!("model: {new_model}");
+    if new_provider != old_provider {
+        let transcript_path = root.join("transcript.json");
+        if let Some(doc) = fs_util::read_json(&transcript_path)? {
+            let items = doc
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let Some(converted) = crate::providers::convert(&items, &old_provider, &new_provider)
+            else {
+                anyhow::bail!("a session cannot move from {old_provider} to {new_provider}");
+            };
+            let note = format!(
+                "[harness] the person switched the model from {old_model} to {new_model}. transcript.json was converted to the {new_provider} API format; earlier reasoning could not be carried over."
+            );
+            let mut items = converted;
+            items.push(json!({"role":"user","content":note}));
+            let out = json!({"items": items});
+            crate::fs_util::atomic_write_json(&transcript_path, &out)?;
+            // The converted transcript is the new known-good state: no turn is in flight.
+            crate::fs_util::atomic_write_json(&root.join("transcript.last_good.json"), &out)?;
+            summary = format!(
+                "model: {new_model} (transcript converted {old_provider} -> {new_provider})"
+            );
+        }
+    }
+    crate::fs_util::atomic_write_json(&path, &raw)?;
+    Ok(summary)
+}
+
 pub fn context_block(cwd: &Path, trusted: bool) -> String {
     let os = std::env::consts::OS;
     let date = chrono::Local::now().format("%Y-%m-%d");

@@ -206,11 +206,18 @@ fn apply_cli_overrides(root: &std::path::Path, overrides: &Value) -> Result<()> 
     let Some(ov) = overrides.as_object().filter(|o| !o.is_empty()) else {
         return Ok(());
     };
+    // A model override on a resumed session must re-route gateways and convert the
+    // transcript when the protocol changes, exactly like an interactive /model pick.
+    if let Some(model) = ov.get("model").and_then(Value::as_str) {
+        crate::session::apply_model_switch(root, model)?;
+    }
     let path = root.join("config.json");
     let mut raw = crate::fs_util::read_json(&path)?.unwrap_or_else(|| json!({}));
     if let Some(obj) = raw.as_object_mut() {
         for (k, v) in ov {
-            obj.insert(k.clone(), v.clone());
+            if k != "model" {
+                obj.insert(k.clone(), v.clone());
+            }
         }
     }
     crate::fs_util::atomic_write_json(&path, &raw)?;

@@ -114,6 +114,10 @@ impl StdioClient {
             next: 1,
         })
     }
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         self.request_timeout(method, params, Duration::from_secs(30))
     }
@@ -639,6 +643,21 @@ pub fn serve_daemon(name: &str, idle: Duration) -> Result<i32> {
                 let mut buf = String::new();
                 use std::io::Read;
                 let _ = conn.read_to_string(&mut buf);
+                if !client.alive() {
+                    match StdioClient::spawn(name, &spec).and_then(|mut c| {
+                        c.request("initialize", init_params())?;
+                        c.notify("notifications/initialized", json!({}))?;
+                        Ok(c)
+                    }) {
+                        Ok(c) => client = c,
+                        Err(e) => {
+                            let reply = json!({"error":format!("MCP child exited and restart failed: {e}")});
+                            let _ =
+                                conn.write_all((serde_json::to_string(&reply)? + "\n").as_bytes());
+                            continue;
+                        }
+                    }
+                }
                 let reply = match serde_json::from_str::<Value>(buf.trim()) {
                     Ok(req) => match req.get("op").and_then(Value::as_str) {
                         Some("ping") => json!({"ok":true}),

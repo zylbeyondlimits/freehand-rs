@@ -240,14 +240,13 @@ fn push_user_echo(scroll: &mut Scrollback, text: &str, pal: &super::palette::Pal
 }
 
 /// Fetch live `/v1/models` rows from the configured gateway/provider, in the background.
-fn spawn_live_models(root: &Path) -> tokio::sync::oneshot::Receiver<Vec<(String, String)>> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
+fn spawn_live_models(root: &Path, tx: tokio::sync::mpsc::UnboundedSender<AgentMsg>) {
     let cfg = crate::session::load_config(root).unwrap_or_else(|_| json!({}));
     tokio::spawn(async move {
-        let rows = crate::cli::fetch_models_rows(&cfg).await.unwrap_or_default();
-        let _ = tx.send(rows);
+        let result = crate::cli::fetch_models_rows(&cfg).await;
+        let rows = result.unwrap_or_default();
+        let _ = tx.send(AgentMsg::LiveModels(rows));
     });
-    rx
 }
 
 fn model_picker(current: &str) -> ActivePicker {
@@ -671,6 +670,8 @@ enum AgentMsg {
     },
     Done(Result<String, String>),
     Notice(String),
+    LiveModels(Vec<(String, String)>),
+    EditNote(String),
 }
 
 async fn run_turn(
@@ -722,6 +723,20 @@ async fn run_turn(
                             .unwrap_or("")
                             .to_string(),
                     ));
+                    continue;
+                }
+                if v.get("type").and_then(Value::as_str) == Some("context_edit") {
+                    let before = v.get("bytes_before").and_then(Value::as_u64).unwrap_or(0);
+                    let after = v.get("bytes_after").and_then(Value::as_u64).unwrap_or(0);
+                    let pct = if before > 0 {
+                        ((before as i64 - after as i64) * 100) / before as i64
+                    } else {
+                        0
+                    };
+                    let sign = if pct >= 0 { format!("-{pct}%") } else { format!("+{}%", -pct) };
+                    let _ = tx_events.send(AgentMsg::EditNote(format!(
+                        "The model edited its own context · {before} → {after} ({sign})"
+                    )));
                     continue;
                 }
                 if v.get("type").and_then(Value::as_str) == Some("reasoning") {
@@ -1050,7 +1065,6 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut menu_open = true;
     let mut menu_index: usize = 0;
     let mut help_open = false;
-    let mut live_models_rx: Option<tokio::sync::oneshot::Receiver<Vec<(String, String)>>> = None;
     let mut live_models_done = false;
     let mut edit_flash: Option<(String, Instant)> = None;
     let mut stream_text = String::new();
@@ -1090,6 +1104,11 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
         tokio::spawn(run_turn(r, String::new(), tx2, c, inbox, vec![], false));
     }
     loop {
+        if let Some((_, t)) = edit_flash
+            && t.elapsed().as_secs() > 5
+        {
+            edit_flash = None;
+        }
         let model_picker_open = active_picker
             .as_ref()
             .map(|a| matches!(a.action, PickerAction::Model))
@@ -1097,28 +1116,9 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
         if !model_picker_open {
             live_models_done = false;
         }
-        if model_picker_open && live_models_rx.is_none() && !live_models_done {
+        if model_picker_open && !live_models_done {
             live_models_done = true;
-            live_models_rx = Some(spawn_live_models(&current_root));
-        }
-        if let Some(rx) = live_models_rx.as_mut() {
-            match rx.try_recv() {
-                Ok(rows) => {
-                    live_models_rx = None;
-                    if let Some(active) = active_picker.as_mut()
-                        && matches!(active.action, PickerAction::Model)
-                    {
-                        let mut seen: std::collections::HashSet<String> = active.picker.items.iter().map(|(l, _)| l.clone()).collect();
-                        for (model, desc) in rows {
-                            if seen.insert(model.clone()) {
-                                active.picker.items.push((model, desc));
-                            }
-                        }
-                    }
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => live_models_rx = None,
-            }
+            spawn_live_models(&current_root, tx.clone());
         }
         guard.terminal.draw(|f| {
             use ratatui::style::{Modifier, Style};
@@ -1870,6 +1870,22 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             scroll.push_markdown(&line);
                         } else if line.starts_with("\n$ ") {
                             scroll.push(Line::from(format!("$ {} …", line.trim_start_matches("\n$ "))));
+                        }
+                    }
+                    AgentMsg::EditNote(note) => {
+                        edit_flash = Some((note, Instant::now()));
+                    }
+                    AgentMsg::LiveModels(rows) => {
+                        if let Some(active) = active_picker.as_mut()
+                            && matches!(active.action, PickerAction::Model)
+                        {
+                            let mut seen: std::collections::HashSet<String> =
+                                active.picker.items.iter().map(|(l, _)| l.clone()).collect();
+                            for (model, desc) in rows {
+                                if seen.insert(model.clone()) {
+                                    active.picker.items.push((model, desc));
+                                }
+                            }
                         }
                     }
                     AgentMsg::Notice(msg) => {

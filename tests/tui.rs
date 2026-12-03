@@ -278,3 +278,54 @@ fn vi_normal_x_deletes_instead_of_typing() {
         "x in normal mode deletes, never types: {text:?}"
     );
 }
+
+/// A mock `/v1/models` gateway: one lightweight TCP listener answering a fixed JSON body.
+fn spawn_models_mock(models: &[&str]) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let data: Vec<serde_json::Value> = models
+        .iter()
+        .map(|m| serde_json::json!({"id": m}))
+        .collect();
+    let body = serde_json::json!({"data": data}).to_string();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            use std::io::{Read, Write};
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    port
+}
+
+#[test]
+fn model_picker_fetches_live_gateway_models() {
+    let port = spawn_models_mock(&["mock-alpha-live", "mock-beta-live"]);
+    let settings = serde_json::json!({
+        "provider": "openai-chat",
+        "api_base": format!("http://127.0.0.1:{port}/v1"),
+        "api_key_env": "FREEHAND_TEST_NO_KEY",
+    });
+    // Alt-P opens the picker; the background fetch merges the live rows in, and typing
+    // a filter query narrows to them (they append after the cached rows).
+    let (status, text) = run_freehand_pty_seeded(
+        &[(900, b"\x1bp"), (1200, b"mock"), (800, b"\x1b"), (250, b"\x03")],
+        Some(settings),
+    );
+    assert!(status.success(), "status={status:?}");
+    let stripped = strip_ansi(&text);
+    assert!(
+        stripped.contains("mock-alpha-live"),
+        "live /v1/models rows missing from the picker: {stripped:?}"
+    );
+    assert!(
+        stripped.contains("mock-beta-live"),
+        "second live model missing: {stripped:?}"
+    );
+}

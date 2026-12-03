@@ -127,6 +127,144 @@ pub fn update_last_message(root: &Path, key: &str, value: Value) -> Result<()> {
     Ok(())
 }
 
+pub const TITLE_PROMPT: &str = "You name conversations. Given the start of one, reply with a title for it and nothing else: at most six words, in the language the person writes in, without quotes, Markdown or a full stop. Do not call a tool.";
+
+pub fn clean_title(reply: &str) -> String {
+    let mut line = reply
+        .trim()
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    for _ in 0..2 {
+        line = line
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .trim_matches(|c| {
+                matches!(
+                    c,
+                    '*' | '_'
+                        | '`'
+                        | '"'
+                        | '\''
+                        | '“'
+                        | '”'
+                        | '‘'
+                        | '’'
+                        | '「'
+                        | '」'
+                        | '『'
+                        | '』'
+                )
+            })
+            .trim()
+            .to_string();
+        for prefix in ["title:", "Title:", "TITLE:", "标题:", "标题："] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                line = rest.trim().to_string();
+            }
+        }
+    }
+    line = line
+        .trim_end_matches(['.', '。', '!', '！'])
+        .trim()
+        .chars()
+        .take(80)
+        .collect();
+    line
+}
+
+pub fn auto_titles() -> bool {
+    fs_util::read_json(&fs_util::freehand_home().join("config.json"))
+        .ok()
+        .flatten()
+        .and_then(|c| {
+            c.get("session_titles")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .as_deref()
+        != Some("off")
+}
+
+pub fn set_title(root: &Path, title: &str) -> Result<()> {
+    let path = root.join("session.json");
+    if let Some(mut info) = fs_util::read_json(&path)? {
+        info["title"] = json!(title);
+        fs_util::atomic_write_json(&path, &info)?;
+    }
+    Ok(())
+}
+
+pub async fn auto_title(root: &Path) -> Option<String> {
+    if !auto_titles() {
+        return None;
+    }
+    let info = fs_util::read_json(&root.join("session.json"))
+        .ok()
+        .flatten()?;
+    if info
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.is_empty())
+    {
+        return None;
+    }
+    let messages = fs_util::read_json(&root.join("messages.json"))
+        .ok()
+        .flatten()?;
+    let arr = messages.as_array()?;
+    let asked = arr
+        .iter()
+        .find(|e| e.get("kind").and_then(Value::as_str) == Some("user"))
+        .and_then(|e| e.get("text").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(2000)
+        .collect::<String>();
+    if asked.is_empty() {
+        return None;
+    }
+    let said = arr
+        .iter()
+        .find(|e| e.get("kind").and_then(Value::as_str) == Some("assistant"))
+        .and_then(|e| e.get("text").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(1000)
+        .collect::<String>();
+    let cfg = fs_util::read_json(&root.join("config.json"))
+        .ok()
+        .flatten()?;
+    let mut text = format!("The person wrote:\n{asked}");
+    if !said.is_empty() {
+        text += &format!("\n\nThe reply began:\n{said}");
+    }
+    let (reply, had_calls) = crate::agent::one_shot(cfg, TITLE_PROMPT, &text)
+        .await
+        .ok()?;
+    let title = clean_title(&reply);
+    if title.is_empty() || had_calls {
+        return None;
+    }
+    let latest = fs_util::read_json(&root.join("session.json"))
+        .ok()
+        .flatten()?;
+    if latest
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.is_empty())
+    {
+        return None;
+    }
+    set_title(root, &title).ok()?;
+    Some(title)
+}
+
 pub fn create(cwd: &Path, task: &str, interactive: bool, overrides: &Value) -> Result<PathBuf> {
     fs_util::ensure_private_dir(&fs_util::freehand_home())?;
     fs::create_dir_all(sessions_root())?;
@@ -158,7 +296,7 @@ pub fn create(cwd: &Path, task: &str, interactive: bool, overrides: &Value) -> R
         json!({"kind":"user","text":first_user_text(task),"context":task_text,"items":0}),
     )?;
     fs_util::atomic_write_text(&root.join("log/journal.jsonl"), "")?;
-    let info = json!({"id":id,"cwd":fs_util::canonicalize(cwd).to_string_lossy(),"project":cwd.file_name().and_then(|n|n.to_str()).unwrap_or(""),"created":chrono::Utc::now().to_rfc3339(),"interactive":interactive,"title":first_user_text(task),"preview":first_user_text(task)});
+    let info = json!({"id":id,"cwd":fs_util::canonicalize(cwd).to_string_lossy(),"project":cwd.file_name().and_then(|n|n.to_str()).unwrap_or(""),"created":chrono::Utc::now().to_rfc3339(),"interactive":interactive,"preview":first_user_text(task)});
     fs_util::atomic_write_json(&root.join("session.json"), &info)?;
     fs_util::atomic_write_json(
         &root.join(".state/meta.json"),

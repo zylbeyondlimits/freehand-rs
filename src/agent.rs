@@ -129,6 +129,61 @@ struct PreparedCall {
     env: std::collections::HashMap<String, String>,
 }
 
+pub async fn one_shot(config: Value, prompt: &str, text: &str) -> Result<(String, bool)> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("title");
+    std::fs::create_dir_all(root.join(".state"))?;
+    crate::fs_util::atomic_write_json(&root.join("transcript.json"), &json!({"items":[]}))?;
+    std::fs::write(root.join("prompt.md"), prompt)?;
+    let mut cfg = config;
+    cfg["stream"] = json!(false);
+    cfg["status_line"] = json!(false);
+    cfg["progress_updates"] = json!(false);
+    let mut agent = Agent::new(&root, cfg, false, None, CancellationToken::new())?;
+    let (token, credential_kind) = agent.credential().await?;
+    let user = agent
+        .provider
+        .user(&[json!({"type":"input_text","text":text})]);
+    let request = ProviderRequest {
+        cfg: agent.config.clone(),
+        items: vec![user],
+        prompt: prompt.to_string(),
+        tools: vec![],
+        session_id: "title".into(),
+        token,
+        credential_kind,
+        cancel: CancellationToken::new(),
+        stream_tx: None,
+        request_tx: None,
+        request_ends: vec![],
+        steer_inbox: None,
+        steerable_interface: false,
+    };
+    let mut last_error = None;
+    let mut response = None;
+    for _ in 0..2 {
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            agent.provider.send(request.clone()),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
+                response = Some(resp);
+                break;
+            }
+            Ok(Err(e)) => last_error = Some(e.to_string()),
+            Err(_) => last_error = Some("title request timed out".into()),
+        }
+    }
+    let resp = response.ok_or_else(|| {
+        anyhow::anyhow!(last_error.unwrap_or_else(|| "title request failed".into()))
+    })?;
+    let (output, calls, reply) = agent.provider.digest(&resp, false);
+    let _ = output;
+    Ok((reply, !calls.is_empty()))
+}
+
 impl Agent {
     pub fn new(
         root: &Path,

@@ -114,6 +114,7 @@ fn run_editor_suspended(guard: &mut TerminalGuard, path: &Path, initial: &str) -
 enum AgentMsg {
     Line(String),
     Done(Result<String, String>),
+    Notice(String),
 }
 
 async fn run_turn(
@@ -344,6 +345,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut last_esc: Option<Instant> = None;
     let mut history_query: Option<String> = None;
     let mut scroll_query: Option<(String, usize)> = None;
+    let mut title_spawned = false;
     if let Ok(mut agent_probe) = crate::transcript::Transcript::new(&current_root)
         .load_initial()
         .map(|_| ())
@@ -463,7 +465,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                     }
                                     text = text.trim().to_string();
                                     if text.starts_with('/') {
-                                        let handled = handle_command(&text, &mut current_root, &mut scroll, &mut status, &mut input, &mut mouse_enabled, &mut guard).await;
+                                        let handled = handle_command(&text, &mut current_root, &mut scroll, &mut status, &mut input, &mut mouse_enabled, &mut guard, tx.clone()).await;
                                         if handled == "quit" { break; }
                                         if let Some(prompt) = handled.strip_prefix("submit:") {
                                             let prompt = prompt.to_string();
@@ -669,10 +671,19 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                     AgentMsg::Line(line) => {
                         for l in super::markdown::render_markdown(&line, guard.terminal.size()?.width.saturating_sub(2) as usize) { scroll.push(l); }
                     }
+                    AgentMsg::Notice(msg) => {
+                        status = msg.clone();
+                        scroll.push(Line::from(format!("[auth] {msg}")));
+                    }
                     AgentMsg::Done(result) => {
                         running = false;
                         match result {
                             Ok(reply) => {
+                                if !title_spawned {
+                                    title_spawned = true;
+                                    let title_root = current_root.clone();
+                                    tokio::spawn(async move { let _ = crate::session::auto_title(&title_root).await; });
+                                }
                                 status = "ready".into();
                                 if crate::config::load_settings().get("notifications").and_then(Value::as_bool).unwrap_or(true) {
                                     notify_macos("Freehand", if reply.trim().is_empty() { "turn completed" } else { reply.lines().next().unwrap_or("turn completed") });
@@ -722,6 +733,7 @@ fn write_session_setting(root: &Path, key: &str, value: Value) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_command(
     text: &str,
     root: &mut PathBuf,
@@ -730,6 +742,7 @@ async fn handle_command(
     input: &mut Input,
     mouse_enabled: &mut bool,
     guard: &mut TerminalGuard,
+    notice_tx: tokio::sync::mpsc::UnboundedSender<AgentMsg>,
 ) -> String {
     let aliased;
     let text = if text.starts_with("/clear") {
@@ -1037,9 +1050,51 @@ async fn handle_command(
             }
         }
         "/login" => {
-            *status = "use `freehand login` outside the full-screen UI for browser sign-in".into()
+            *status = "browser sign-in started; complete it in the browser".into();
+            let tx2 = notice_tx.clone();
+            tokio::spawn(async move {
+                let msg = match crate::auth::login(
+                    false,
+                    crate::auth::DEFAULT_PORT,
+                    true,
+                    Duration::from_secs(600),
+                )
+                .await
+                {
+                    Ok((acct, first)) => format!(
+                        "signed in as {}{}",
+                        acct.get("email")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ChatGPT account"),
+                        if first { "" } else { " (updated sign-in)" }
+                    ),
+                    Err(e) => format!("sign-in failed: {e}"),
+                };
+                let _ = tx2.send(AgentMsg::Notice(msg));
+            });
         }
-        "/logout" => *status = "use `freehand logout` outside the full-screen UI".into(),
+        "/logout" => {
+            let tx2 = notice_tx.clone();
+            tokio::spawn(async move {
+                let revoked = crate::auth::logout().await.unwrap_or(false);
+                let store = crate::auth::Store::default();
+                let msg = match store.lock().and_then(|_lock| {
+                    store.write(&json!({"active":null,"accounts":{},"api_keys":{}}))
+                }) {
+                    Ok(_) => format!(
+                        "removed Freehand credentials{}",
+                        if revoked {
+                            ""
+                        } else {
+                            " (server revocation unconfirmed)"
+                        }
+                    ),
+                    Err(e) => format!("logout failed: {e}"),
+                };
+                let _ = tx2.send(AgentMsg::Notice(msg));
+            });
+            *status = "signing out…".into();
+        }
         "/status" => {
             let cfg = crate::session::load_config(root)
                 .ok()

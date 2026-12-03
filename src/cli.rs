@@ -314,6 +314,7 @@ pub async fn run_print(cli: &Cli) -> Result<i32> {
     }
     match result {
         Ok(summary) => {
+            let _ = crate::session::auto_title(&root).await;
             if cli.json {
                 println!(
                     "{}",

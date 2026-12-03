@@ -365,7 +365,11 @@ pub async fn tools(name: &str, tool: Option<&str>) -> Result<Value> {
 pub async fn tools_timeout(name: &str, tool: Option<&str>, timeout: Duration) -> Result<Value> {
     let cfg = server_config(name)?;
     if cfg.get("url").is_some() {
-        let url = cfg.get("url").and_then(Value::as_str).unwrap().to_string();
+        let url = cfg
+            .get("url")
+            .and_then(Value::as_str)
+            .context("MCP server url must be a string")?
+            .to_string();
         let headers = cfg.get("headers").cloned().unwrap_or_else(|| json!({}));
         let (_init, session) = http_request_timeout(
             &url,
@@ -459,7 +463,11 @@ pub async fn call_timeout(
 ) -> Result<String> {
     let cfg = server_config(name)?;
     if cfg.get("url").is_some() {
-        let url = cfg.get("url").and_then(Value::as_str).unwrap().to_string();
+        let url = cfg
+            .get("url")
+            .and_then(Value::as_str)
+            .context("MCP server url must be a string")?
+            .to_string();
         let headers = cfg.get("headers").cloned().unwrap_or_else(|| json!({}));
         let (_init, session) = http_request_timeout(
             &url,
@@ -570,12 +578,14 @@ fn ensure_persistent(name: &str, spec: &Value, timeout: Duration) -> Result<std:
     if sock.exists() && sock_call(&sock, json!({"op":"ping"}), Duration::from_secs(2)).is_ok() {
         return Ok(sock);
     }
-    let _ = std::fs::remove_file(&sock);
+    // Serialize startup before touching the socket path: unlinking a live daemon's
+    // socket underneath it would strand every later client.
     let lock_path = sock.with_extension("lock");
     let _startup_lock = crate::fs_util::FileLock::lock(&lock_path)?;
     if sock.exists() && sock_call(&sock, json!({"op":"ping"}), Duration::from_secs(2)).is_ok() {
         return Ok(sock);
     }
+    let _ = std::fs::remove_file(&sock);
     let exe = std::env::current_exe().context("locate freehand executable")?;
     let mut cmd = Command::new(exe);
     cmd.args(["mcp", "_daemon", name])
@@ -653,6 +663,8 @@ pub fn serve_daemon(name: &str, idle: Duration) -> Result<i32> {
     while last_active.elapsed() < idle {
         match listener.accept() {
             Ok((mut conn, _)) => {
+                // macOS accepts sockets with the listener's O_NONBLOCK; proxy reads are blocking.
+                let _ = conn.set_nonblocking(false);
                 let mut buf = String::new();
                 use std::io::Read;
                 let _ = conn.read_to_string(&mut buf);

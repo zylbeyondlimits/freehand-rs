@@ -16,6 +16,7 @@ pub const LIVE_TAIL_BYTES: usize = 64 * 1024;
 pub struct BashOutcome {
     pub exit_code: i32,
     pub killed: bool,
+    pub capped: bool,
     pub duration_s: f64,
     pub output: String,
     pub full_output_path: PathBuf,
@@ -48,14 +49,20 @@ pub fn shell_quote(s: &str) -> String {
     if s.is_empty() {
         return "''".into();
     }
-    format!("'{}'", s.replace('\'', r#"'"\''"'"#))
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 pub fn login_command_preserving_path(command: &str) -> String {
     let path = std::env::var("PATH").unwrap_or_default();
+    login_command_with_path(command, &path)
+}
+
+pub fn login_command_with_path(command: &str, path: &str) -> String {
+    // Use the filtered environment's PATH, not the parent process's, so
+    // shell_environment_policy restrictions are honored inside the login shell.
     // Login shells on macOS evaluate path_helper before running the command. Restore the inherited PATH after
     // those startup files so Homebrew, rustup, uv, nvm and active virtual environments keep their precedence.
-    format!("export PATH={}; \n{}", shell_quote(&path), command)
+    format!("export PATH={}; \n{}", shell_quote(path), command)
 }
 
 pub fn filter_env(
@@ -193,10 +200,11 @@ fn wait_child(
     timeout: Duration,
     cancel: Option<&tokio_util::sync::CancellationToken>,
     output_path: Option<&Path>,
-) -> Result<(i32, bool)> {
+) -> Result<(i32, bool, bool)> {
     let start = Instant::now();
     let mut term_at: Option<Instant> = None;
     let mut kill_sent = false;
+    let mut capped = false;
     loop {
         if let Some(status) = child.try_wait()? {
             if term_at.is_some() {
@@ -204,11 +212,18 @@ fn wait_child(
                 // of the whole process group instead of leaving that grandchild behind.
                 kill_group(child.id() as i32, libc::SIGKILL);
             }
-            return Ok((status.code().unwrap_or(-1), term_at.is_some() || kill_sent));
+            return Ok((
+                status.code().unwrap_or(-1),
+                term_at.is_some() || kill_sent,
+                capped,
+            ));
         }
         let over_cap = output_path
             .and_then(|p| fs::metadata(p).ok())
             .is_some_and(|m| m.len() as usize > MAX_CAPTURE_BYTES);
+        if over_cap {
+            capped = true;
+        }
         if cancel.is_some_and(|c| c.is_cancelled()) || start.elapsed() >= timeout || over_cap {
             let pgid = child.id() as i32;
             if term_at.is_none() {
@@ -252,7 +267,10 @@ pub fn execute(
     drop(capture);
 
     let shell = modern_bash();
-    let inner = login_command_preserving_path(command);
+    let inner = match env.get("PATH") {
+        Some(path) => login_command_with_path(command, path),
+        None => login_command_preserving_path(command),
+    };
     // Redirect inside the login shell rather than through a pipe. A detached background child therefore cannot keep
     // a pipe open forever and make the harness wait for output after the foreground shell has exited.
     let wrapped = format!(
@@ -263,7 +281,7 @@ pub fn execute(
     let timeout = Duration::from_secs(timeout_s);
     let start = Instant::now();
     let cancel_ref = cancel.as_ref();
-    let (code, killed) = wait_child(&mut child, timeout, cancel_ref, Some(output_path))?;
+    let (code, killed, capped) = wait_child(&mut child, timeout, cancel_ref, Some(output_path))?;
     let duration = start.elapsed().as_secs_f64();
     if cancel.is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!("cancelled");
@@ -278,6 +296,7 @@ pub fn execute(
     Ok(BashOutcome {
         exit_code: code,
         killed,
+        capped,
         duration_s: duration,
         output: text,
         full_output_path: output_path.to_path_buf(),

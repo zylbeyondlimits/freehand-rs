@@ -473,6 +473,9 @@ pub fn gateway_route(model: &str, gw: &Value) -> Value {
         || low.contains("kimi")
         || low.contains("grok")
         || low.contains("llama")
+        || low.contains("glm")
+        || low.contains("minimax")
+        || low.contains("mistral")
     {
         route.insert("provider".into(), json!(CHAT));
         route.insert("api_base".into(), json!(base));

@@ -467,6 +467,9 @@ pub async fn login(
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
+                // macOS accepts sockets with the listener's O_NONBLOCK; the callback
+                // handshake below uses blocking reads.
+                let _ = stream.set_nonblocking(false);
                 let mut buf = [0u8; 16384];
                 let n = stream.read(&mut buf)?;
                 let text = String::from_utf8_lossy(&buf[..n]).to_string();

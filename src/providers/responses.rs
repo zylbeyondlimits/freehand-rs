@@ -315,8 +315,10 @@ impl ResponsesProvider {
     ) -> Result<Value, ProviderError> {
         let mut ws_url = if let Some(rest) = url.strip_prefix("https:") {
             format!("wss:{rest}")
+        } else if let Some(rest) = url.strip_prefix("http:") {
+            format!("ws:{rest}")
         } else {
-            format!("ws:{}", &url[5..])
+            format!("ws://{}", url.trim_start_matches('/'))
         };
         if let Ok(mut u) = url::Url::parse(&ws_url) {
             u.set_username("").ok();

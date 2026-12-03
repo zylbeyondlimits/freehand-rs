@@ -395,8 +395,17 @@ impl Agent {
             .get("api_key_env")
             .and_then(Value::as_str)
             .unwrap_or(self.provider.api_key_env());
+        // A ChatGPT OAuth bearer token is only ever sent to OpenAI itself; a custom
+        // api_base under auth "auto" must fall through to the API key instead.
+        let api_base = self
+            .config
+            .get("api_base")
+            .and_then(Value::as_str)
+            .unwrap_or("https://api.openai.com/v1")
+            .trim_end_matches('/');
         if matches!(mode, "auto" | "chatgpt")
             && self.provider.name() == providers::RESPONSES
+            && api_base == "https://api.openai.com/v1"
             && let Some(t) = auth::Store::default()
                 .access_token_result(false)
                 .await
@@ -822,7 +831,13 @@ impl Agent {
     ) -> Value {
         let text = match outcome {
             Ok(o) => {
-                let body = if o.killed {
+                let body = if o.capped {
+                    format!(
+                        "{}[output exceeded the {} MB capture cap; process killed]",
+                        o.output,
+                        crate::bash::MAX_CAPTURE_BYTES / (1024 * 1024)
+                    )
+                } else if o.killed {
                     format!("{}[killed after {}s]", o.output, prepared.timeout)
                 } else {
                     format!("{}[exit {}, {:.1}s]", o.output, o.exit_code, o.duration_s)

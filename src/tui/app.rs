@@ -1458,11 +1458,11 @@ async fn handle_command(
             }
         }
         "/model" => {
-            let mut raw = crate::fs_util::read_json(&root.join("config.json"))
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| json!({}));
             if args.is_empty() {
+                let raw = crate::fs_util::read_json(&root.join("config.json"))
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| json!({}));
                 let current = raw.get("model").and_then(Value::as_str).unwrap_or("");
                 *active_picker = Some(model_picker(current));
             } else {

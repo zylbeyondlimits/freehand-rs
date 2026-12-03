@@ -134,20 +134,20 @@ pub fn apply_model_switch(root: &Path, new_model: &str) -> Result<String> {
     }
     // low/medium/high mean the same thing on every protocol; provider-specific levels
     // (none/off/minimal/xhigh) do not transfer and fall back to the new model's default.
-    if let Some(effort) = explicit_effort {
-        if matches!(effort.as_str(), "low" | "medium" | "high") {
-            raw["reasoning_effort"] = json!(effort);
-        }
+    if let Some(effort) = explicit_effort
+        && matches!(effort.as_str(), "low" | "medium" | "high")
+    {
+        raw["reasoning_effort"] = json!(effort);
     }
 
     // Behind a multi-family gateway the provider and api_base follow the model family.
     let gateway = merged.get("gateway").cloned().filter(|g| g.is_object());
-    if let Some(gw) = &gateway {
-        if let Some(route) = crate::config::gateway_route(new_model, gw).as_object() {
-            for (k, v) in route {
-                if !v.is_null() {
-                    raw[k.clone()] = v.clone();
-                }
+    if let Some(gw) = &gateway
+        && let Some(route) = crate::config::gateway_route(new_model, gw).as_object()
+    {
+        for (k, v) in route {
+            if !v.is_null() {
+                raw[k.clone()] = v.clone();
             }
         }
     }

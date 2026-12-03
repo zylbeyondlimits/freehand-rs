@@ -193,10 +193,72 @@ async fn chat_finish_reason_error_is_retryable_stream_failure() {
     ));
 }
 
-#[test]
-fn stream_options_fallback_does_not_require_error_text_match() {
-    // The retry predicate is intentionally based on status plus presence of stream_options alone;
-    // local gateways often return only {"detail":"Unprocessable Entity"} for HTTP 422.
-    let body = serde_json::json!({"stream_options":{"include_usage":true}});
-    assert!(body.get("stream_options").is_some());
+#[tokio::test]
+async fn stream_options_fallback_accepts_generic_gateway_error_text() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bodies2 = bodies.clone();
+    std::thread::spawn(move || {
+        for n in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let read = stream.read(&mut tmp).unwrap();
+                assert!(read > 0);
+                buf.extend_from_slice(&tmp[..read]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let len = headers
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|x| x.trim().to_string())
+                })
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            while buf.len() < header_end + len {
+                let read = stream.read(&mut tmp).unwrap();
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..read]);
+            }
+            let body: Value = serde_json::from_slice(&buf[header_end..header_end + len]).unwrap();
+            bodies2.lock().unwrap().push(body);
+            let (status, ctype, payload) = if n == 0 {
+                (
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    "{\"detail\":\"Unprocessable Entity\"}".to_string(),
+                )
+            } else {
+                let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n".to_string();
+                ("200 OK", "text/event-stream", payload)
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    let provider = providers::chat::ChatProvider;
+    let resp = provider
+        .send(req(format!("http://127.0.0.1:{port}/v1"), "openai-chat"))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.get("status").and_then(Value::as_str),
+        Some("completed")
+    );
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].get("stream_options").is_some());
+    assert!(bodies[1].get("stream_options").is_none());
 }

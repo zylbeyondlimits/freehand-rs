@@ -139,6 +139,7 @@ pub struct Agent {
     pub status: String,
     pub request_ends: Vec<usize>,
     pub edit_boundary: Option<usize>,
+    pub last_context_tokens: u64,
 }
 
 struct PreparedCall {
@@ -240,6 +241,7 @@ impl Agent {
             prompt,
             turn: 0,
             usage: Usage::default(),
+            last_context_tokens: 0,
             cost_usd: 0.0,
             model_calls: 0,
             tool_calls: 0,
@@ -1083,6 +1085,7 @@ impl Agent {
     fn account_usage(&mut self, usage: &Value) {
         let u = canonical_usage(usage);
         self.usage.input += u.input;
+        self.last_context_tokens = u.input + u.cached + u.cache_write;
         self.usage.cached += u.cached;
         self.usage.cache_write += u.cache_write;
         self.usage.output += u.output;
@@ -1098,6 +1101,6 @@ impl Agent {
     }
 
     pub fn usage_json(&self) -> Value {
-        json!({"model_calls":self.model_calls,"tool_calls":self.tool_calls,"input_tokens":self.usage.input,"cached_tokens":self.usage.cached,"cache_write_tokens":self.usage.cache_write,"output_tokens":self.usage.output,"cost_usd":self.cost_usd})
+        json!({"model_calls":self.model_calls,"tool_calls":self.tool_calls,"input_tokens":self.usage.input,"cached_tokens":self.usage.cached,"cache_write_tokens":self.usage.cache_write,"output_tokens":self.usage.output,"cost_usd":self.cost_usd,"last_context_tokens":self.last_context_tokens})
     }
 }

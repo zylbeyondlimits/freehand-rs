@@ -98,7 +98,7 @@ pub fn filter_env(
     if policy
         .get("ignore_default_excludes")
         .and_then(Value::as_bool)
-        == Some(false)
+        != Some(true)
     {
         excludes.extend([
             "*KEY*".to_string(),
@@ -192,25 +192,29 @@ fn wait_child(
     child: &mut Child,
     timeout: Duration,
     cancel: Option<&tokio_util::sync::CancellationToken>,
+    output_path: Option<&Path>,
 ) -> Result<(i32, bool)> {
     let start = Instant::now();
-    let mut term_sent = false;
+    let mut term_at: Option<Instant> = None;
     let mut kill_sent = false;
     loop {
         if let Some(status) = child.try_wait()? {
-            if term_sent {
+            if term_at.is_some() {
                 // The login shell may exit promptly on SIGTERM while a child traps it. Finish the bounded cleanup
                 // of the whole process group instead of leaving that grandchild behind.
                 kill_group(child.id() as i32, libc::SIGKILL);
             }
-            return Ok((status.code().unwrap_or(-1), term_sent || kill_sent));
+            return Ok((status.code().unwrap_or(-1), term_at.is_some() || kill_sent));
         }
-        if cancel.is_some_and(|c| c.is_cancelled()) || start.elapsed() >= timeout {
+        let over_cap = output_path
+            .and_then(|p| fs::metadata(p).ok())
+            .is_some_and(|m| m.len() as usize > MAX_CAPTURE_BYTES);
+        if cancel.is_some_and(|c| c.is_cancelled()) || start.elapsed() >= timeout || over_cap {
             let pgid = child.id() as i32;
-            if !term_sent {
+            if term_at.is_none() {
                 kill_group(pgid, libc::SIGTERM);
-                term_sent = true;
-            } else if !kill_sent && start.elapsed() >= timeout + Duration::from_secs(1) {
+                term_at = Some(Instant::now());
+            } else if !kill_sent && term_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(1)) {
                 kill_group(pgid, libc::SIGKILL);
                 kill_sent = true;
             }
@@ -259,7 +263,7 @@ pub fn execute(
     let timeout = Duration::from_secs(timeout_s);
     let start = Instant::now();
     let cancel_ref = cancel.as_ref();
-    let (code, killed) = wait_child(&mut child, timeout, cancel_ref)?;
+    let (code, killed) = wait_child(&mut child, timeout, cancel_ref, Some(output_path))?;
     let duration = start.elapsed().as_secs_f64();
     if cancel.is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!("cancelled");

@@ -148,3 +148,28 @@ fn snapshots_exclude_build_directories_and_reuse_unchanged_commit() {
     let second = snap.snapshot("test2").unwrap().unwrap();
     assert_eq!(first, second);
 }
+
+#[test]
+fn bash_caps_unbounded_output_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.txt");
+    let env = std::env::vars().collect();
+    let result =
+        freehand::bash::execute("yes x | tr -d '\\n'", 30, dir.path(), &out, env, None).unwrap();
+    assert!(result.killed);
+    assert!(
+        std::fs::metadata(&out).unwrap().len()
+            <= freehand::bash::MAX_CAPTURE_BYTES as u64 + 1024 * 1024
+    );
+}
+
+#[test]
+fn default_environment_filter_removes_key_secret_token() {
+    let env = std::collections::HashMap::from([
+        ("OPENAI_API_KEY".to_string(), "x".to_string()),
+        ("NORMAL_VAR".to_string(), "y".to_string()),
+    ]);
+    let filtered = freehand::bash::filter_env(&env, Some(&serde_json::json!({"inherit":"all"})));
+    assert!(!filtered.contains_key("OPENAI_API_KEY"));
+    assert_eq!(filtered.get("NORMAL_VAR").map(String::as_str), Some("y"));
+}

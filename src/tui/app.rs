@@ -14,8 +14,10 @@ use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio_util::sync::CancellationToken;
@@ -84,12 +86,14 @@ async fn run_turn(
     text: String,
     tx: tokio::sync::mpsc::UnboundedSender<AgentMsg>,
     cancel: CancellationToken,
+    steer_inbox: crate::providers::SteerInbox,
 ) {
     let r = async {
         let cfg = crate::session::load_config(&root).map_err(|e| e.to_string())?;
         let (events, mut rx) = unbounded_channel::<Value>();
         let mut agent = crate::agent::Agent::new(&root, cfg, true, Some(events), cancel)
             .map_err(|e| e.to_string())?;
+        agent.steer_inbox = steer_inbox;
         agent.append_user(&text);
         agent.transcript.save(false).map_err(|e| e.to_string())?;
         let tx_events = tx.clone();
@@ -169,6 +173,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut running = false;
     let mut cancel = CancellationToken::new();
     let (tx, mut rx): (_, UnboundedReceiver<AgentMsg>) = unbounded_channel();
+    let steer_inbox: crate::providers::SteerInbox = Arc::new(Mutex::new(VecDeque::new()));
     let mut status = "ready".to_string();
     scroll.push(Line::from(
         "Freehand — type a message. /help lists commands; Ctrl-C or Esc cancels a running turn.",
@@ -185,8 +190,15 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                 .split(f.area());
             let height = chunks[0].height as usize;
             let total = scroll.lines.len();
-            let start = total.saturating_sub(height);
-            let visible: Vec<Line> = scroll.lines.iter().skip(start).cloned().collect();
+            let end = total.saturating_sub(scroll.scroll);
+            let start = end.saturating_sub(height);
+            let visible: Vec<Line> = scroll
+                .lines
+                .iter()
+                .skip(start)
+                .take(height)
+                .cloned()
+                .collect();
             let p = Paragraph::new(visible)
                 .block(Block::default().borders(Borders::NONE))
                 .wrap(Wrap { trim: false });
@@ -197,8 +209,8 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             let st = Paragraph::new(status.as_str())
                 .style(ratatui::style::Style::default().fg(theme.muted));
             f.render_widget(st, chunks[2]);
-            let x =
-                chunks[1].x + 1 + unicode_width::UnicodeWidthStr::width(input.text.as_str()) as u16;
+            let before_cursor = &input.text[..input.cursor.min(input.text.len())];
+            let x = chunks[1].x + 1 + unicode_width::UnicodeWidthStr::width(before_cursor) as u16;
             f.set_cursor_position((x.min(chunks[1].right().saturating_sub(1)), chunks[1].y + 1));
         })?;
         tokio::select! {
@@ -222,10 +234,11 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                         running = true; cancel = CancellationToken::new();
                                         status = "working…".into();
                                         let tx2 = tx.clone(); let r = root.to_path_buf(); let c = cancel.clone();
-                                        tokio::spawn(run_turn(r, text, tx2, c));
+                                        let inbox = steer_inbox.clone();
+                                        tokio::spawn(run_turn(r, text, tx2, c, inbox));
                                     } else {
-                                        // Queue mid-turn steering text; image-bearing messages remain queued until the turn ends.
-                                        scroll.push(Line::from("[queued for steering]"));
+                                        if let Ok(mut q) = steer_inbox.lock() { q.push_back((text.clone(), vec![])); }
+                                        scroll.push(Line::from("[steering input queued]"));
                                     }
                                 }
                             }
@@ -239,8 +252,38 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             (KeyCode::Char('/'), _) if input.text.is_empty() => { input.insert('/'); }
                             (KeyCode::Char(c), _) => input.insert(c),
                             (KeyCode::Backspace, _) => input.backspace(),
-                            (KeyCode::Up, m) if m.contains(KeyModifiers::ALT) => scroll.page(-10),
-                            (KeyCode::Down, m) if m.contains(KeyModifiers::ALT) => scroll.page(10),
+                            (KeyCode::Left, _) => {
+                                input.cursor = input.text[..input.cursor].char_indices().next_back().map(|(i, _)| i).unwrap_or(0);
+                            }
+                            (KeyCode::Right, _) => {
+                                if input.cursor < input.text.len() {
+                                    input.cursor += input.text[input.cursor..].chars().next().map(char::len_utf8).unwrap_or(0);
+                                }
+                            }
+                            (KeyCode::Home, _) => input.cursor = 0,
+                            (KeyCode::End, _) => input.cursor = input.text.len(),
+                            (KeyCode::Up, m) if m.contains(KeyModifiers::ALT) => scroll.scroll = scroll.scroll.saturating_add(10),
+                            (KeyCode::Down, m) if m.contains(KeyModifiers::ALT) => scroll.scroll = scroll.scroll.saturating_sub(10),
+                            (KeyCode::Up, _) => {
+                                if !input.history.is_empty() {
+                                    let pos = input.history_pos.unwrap_or(input.history.len()).saturating_sub(1);
+                                    input.history_pos = Some(pos);
+                                    input.text = input.history[pos].clone();
+                                    input.cursor = input.text.len();
+                                }
+                            }
+                            (KeyCode::Down, _) => {
+                                if let Some(pos) = input.history_pos {
+                                    if pos + 1 < input.history.len() {
+                                        input.history_pos = Some(pos + 1);
+                                        input.text = input.history[pos + 1].clone();
+                                    } else {
+                                        input.history_pos = None;
+                                        input.text.clear();
+                                    }
+                                    input.cursor = input.text.len();
+                                }
+                            },
                             _ => {}
                         }
                     }

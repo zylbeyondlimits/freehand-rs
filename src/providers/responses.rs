@@ -353,6 +353,7 @@ impl ResponsesProvider {
         let mut items: Vec<(usize, Value)> = Vec::new();
         let mut last: Option<Value> = None;
         let mut streaming = false;
+        let mut buffered_events: Vec<(String, Value)> = Vec::new();
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(50));
         loop {
             if let Some(inbox) = &req.steer_inbox {
@@ -390,7 +391,7 @@ impl ResponsesProvider {
                     let text = match msg { Message::Text(t) => t.to_string(), Message::Close(_) => return Err(ProviderError::StreamInterrupted("the WebSocket closed before the response finished".into())), _ => continue };
                     let Ok(d) = serde_json::from_str::<Value>(&text) else { continue };
                     let kind = d.get("type").and_then(Value::as_str).unwrap_or("");
-                    req.emit(kind, d.clone());
+                    buffered_events.push((kind.to_string(), d.clone()));
                     match kind {
                         "response.steer.accepted" => if !pending.is_empty() { accepted.push(pending.remove(0)); },
                         "response.steer.failed" => if !pending.is_empty() { pending.remove(0); },
@@ -434,6 +435,11 @@ impl ResponsesProvider {
             }
         }
         let _ = socket.close(None).await;
+        // WebSocket output is committed only after a complete successful chain. If any protocol/stream error
+        // caused HTTPS fallback above, none of these events was exposed or counted, so the fallback is clean.
+        for (kind, data) in buffered_events {
+            req.emit(&kind, data);
+        }
         let mut result = last.unwrap_or_else(|| json!({}));
         result["output"] = json!(output);
         result["_steered"] = json!(consumed);

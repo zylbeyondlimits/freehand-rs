@@ -177,6 +177,239 @@ impl ToolTail {
     }
 }
 
+#[derive(Debug)]
+enum PickerAction {
+    Model,
+    Resume(std::collections::HashMap<String, PathBuf>),
+    Theme,
+    Skills,
+    Mcp,
+    Command,
+}
+
+struct ActivePicker {
+    picker: super::picker::Picker,
+    action: PickerAction,
+}
+
+fn model_picker(current: &str) -> ActivePicker {
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if !current.is_empty() {
+        rows.push((current.to_string(), "current model".to_string()));
+        seen.insert(current.to_string());
+    }
+    for (model, window) in crate::config::context_windows() {
+        if seen.insert(model.to_string()) {
+            rows.push((model.to_string(), format!("context {window}")));
+        }
+    }
+    if let Some(models) = crate::config::models_cache()
+        .get("models")
+        .and_then(Value::as_object)
+    {
+        for (model, entry) in models {
+            if seen.insert(model.clone()) {
+                let desc = entry
+                    .get("context_window")
+                    .and_then(Value::as_u64)
+                    .map(|w| format!("context {w}"))
+                    .unwrap_or_default();
+                rows.push((model.clone(), desc));
+            }
+        }
+    }
+    rows.sort();
+    ActivePicker {
+        picker: super::picker::Picker::new("Model — type to filter", rows),
+        action: PickerAction::Model,
+    }
+}
+
+fn resume_picker(cwd: &Path) -> ActivePicker {
+    let mut rows = Vec::new();
+    let mut paths = std::collections::HashMap::new();
+    for session in crate::session::list_fast() {
+        let Some(path) = session.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let root = PathBuf::from(path);
+        let same = crate::fs_util::read_json(&root.join("config.json"))
+            .ok()
+            .flatten()
+            .and_then(|c| c.get("workdir").and_then(Value::as_str).map(str::to_string))
+            .is_some_and(|w| {
+                crate::fs_util::canonicalize(Path::new(&w)) == crate::fs_util::canonicalize(cwd)
+            });
+        if !same {
+            continue;
+        }
+        let id = session
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let title = session
+            .get("title")
+            .or_else(|| session.get("preview"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let created = session.get("created").and_then(Value::as_str).unwrap_or("");
+        rows.push((id.clone(), format!("{created}  {title}")));
+        paths.insert(id, root);
+    }
+    ActivePicker {
+        picker: super::picker::Picker::new("Resume session — type to filter", rows),
+        action: PickerAction::Resume(paths),
+    }
+}
+
+fn theme_picker() -> ActivePicker {
+    ActivePicker {
+        picker: super::picker::Picker::new(
+            "Theme — type to filter",
+            vec![
+                (
+                    "auto".into(),
+                    "follow the terminal/system appearance".into(),
+                ),
+                ("dark".into(), "dark theme".into()),
+                ("light".into(), "light theme".into()),
+            ],
+        ),
+        action: PickerAction::Theme,
+    }
+}
+
+fn skills_picker(cwd: &Path) -> ActivePicker {
+    let rows = crate::commands::skills_list(cwd)
+        .into_iter()
+        .map(|(name, desc, path)| (name, format!("{desc} ({})", path.display())))
+        .collect();
+    ActivePicker {
+        picker: super::picker::Picker::new("Skills — type to filter", rows),
+        action: PickerAction::Skills,
+    }
+}
+
+fn mcp_picker() -> ActivePicker {
+    let rows = crate::mcp::servers()
+        .into_iter()
+        .map(|(name, cfg)| {
+            let desc = cfg
+                .get("command")
+                .and_then(Value::as_str)
+                .or_else(|| cfg.get("url").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            (name, desc)
+        })
+        .collect();
+    ActivePicker {
+        picker: super::picker::Picker::new("MCP servers — type to filter", rows),
+        action: PickerAction::Mcp,
+    }
+}
+
+fn picker_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
+    let width = (area.width * 3 / 4).max(40).min(area.width);
+    let height = (area.height * 2 / 3).max(10).min(area.height);
+    ratatui::layout::Rect {
+        x: (area.width.saturating_sub(width)) / 2,
+        y: (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    }
+}
+
+fn render_picker(f: &mut ratatui::Frame<'_>, active: &ActivePicker) {
+    let popup = picker_area(f.area());
+    f.render_widget(Clear, popup);
+    let picker = &active.picker;
+    let rows = picker.filtered();
+    let inner_height = popup.height.saturating_sub(4) as usize;
+    let start = if picker.selected >= inner_height && inner_height > 0 {
+        picker.selected + 1 - inner_height
+    } else {
+        0
+    };
+    let mut lines = vec![
+        Line::from(format!("filter: {}", picker.query)),
+        Line::from(""),
+    ];
+    for (pos, (name, desc)) in rows.iter().enumerate().skip(start).take(inner_height) {
+        let marker = if pos == picker.selected { "›" } else { " " };
+        lines.push(Line::from(format!("{marker} {name:<24} {desc}")));
+    }
+    if rows.is_empty() {
+        lines.push(Line::from("  no matches"));
+    }
+    let title = format!("{} — Enter selects, Esc closes", picker.title);
+    f.render_widget(
+        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title)),
+        popup,
+    );
+}
+
+fn apply_picker_choice(
+    active: ActivePicker,
+    root: &mut PathBuf,
+    input: &mut Input,
+    status: &mut String,
+) {
+    let Some(choice) = active.picker.choose() else {
+        *status = "no selection".into();
+        return;
+    };
+    match active.action {
+        PickerAction::Model => {
+            let mut raw = crate::fs_util::read_json(&root.join("config.json"))
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| json!({}));
+            let current_merged = crate::session::load_config(root).unwrap_or_else(|_| json!({}));
+            raw["model"] = json!(choice);
+            if let Some(obj) = crate::config::model_changes(&current_merged, &choice).as_object() {
+                for (k, v) in obj {
+                    raw[k.clone()] = v.clone();
+                }
+            }
+            *status = match crate::fs_util::atomic_write_json(&root.join("config.json"), &raw) {
+                Ok(_) => format!("model: {choice}"),
+                Err(e) => format!("model change failed: {e}"),
+            };
+        }
+        PickerAction::Resume(paths) => {
+            if let Some(path) = paths.get(&choice) {
+                *root = path.clone();
+                *status = format!("resumed {}", root.display());
+            } else {
+                *status = "session not found".into();
+            }
+        }
+        PickerAction::Theme => {
+            let _ = crate::config::save_setting("theme", json!(choice));
+            *status = format!("theme preference saved: {choice}; restart to repaint fully");
+        }
+        PickerAction::Skills => {
+            input.text = format!("/{choice} ");
+            input.cursor = input.text.len();
+            *status = "skill command prepared; add arguments and press Enter".into();
+        }
+        PickerAction::Mcp => {
+            input.text = format!("/mcp {choice}");
+            input.cursor = input.text.len();
+            *status = "MCP command prepared; press Enter to list tools".into();
+        }
+        PickerAction::Command => {
+            input.text = format!("{choice} ");
+            input.cursor = input.text.len();
+            *status = "command prepared".into();
+        }
+    }
+}
+
 enum AgentMsg {
     Line(String),
     Tool {
@@ -438,6 +671,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut show_tools = true;
     let mut latest_tool: Option<(PathBuf, String)> = None;
     let mut tail_view: Option<ToolTail> = None;
+    let mut active_picker: Option<ActivePicker> = None;
     if let Ok(mut agent_probe) = crate::transcript::Transcript::new(&current_root)
         .load_initial()
         .map(|_| ())
@@ -524,6 +758,9 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                     .wrap(Wrap { trim: false });
                 f.render_widget(body, popup);
             }
+            if let Some(picker) = active_picker.as_ref() {
+                render_picker(f, picker);
+            }
             let before_cursor = &input.text[..input.cursor.min(input.text.len())];
             let x = chunks[1].x + 1 + unicode_width::UnicodeWidthStr::width(before_cursor) as u16;
             f.set_cursor_position((x.min(chunks[1].right().saturating_sub(1)), chunks[1].y + 1));
@@ -532,6 +769,27 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             Some(Ok(ev)) = events.next() => {
                 match ev {
                     Event::Key(KeyEvent { code, modifiers, .. }) => {
+                        if active_picker.is_some() {
+                            match code {
+                                KeyCode::Esc => {
+                                    active_picker = None;
+                                    status = "picker closed".into();
+                                }
+                                KeyCode::Enter => {
+                                    if let Some(active) = active_picker.take() {
+                                        apply_picker_choice(active, &mut current_root, &mut input, &mut status);
+                                    }
+                                }
+                                KeyCode::Up => active_picker.as_mut().unwrap().picker.move_up(),
+                                KeyCode::Down => active_picker.as_mut().unwrap().picker.move_down(),
+                                KeyCode::Backspace => active_picker.as_mut().unwrap().picker.backspace(),
+                                KeyCode::Char(c) if !modifiers.contains(KeyModifiers::CONTROL) => {
+                                    active_picker.as_mut().unwrap().picker.insert_query(&c.to_string());
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
                         match (code, modifiers) {
                             (KeyCode::Char('z'), m) if m.contains(KeyModifiers::CONTROL) => {
                                 if let Err(e) = suspend_and_resume(&mut guard) { status = format!("resume failed: {e}"); }
@@ -585,7 +843,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                     }
                                     text = text.trim().to_string();
                                     if text.starts_with('/') {
-                                        let handled = handle_command(&text, &mut current_root, &mut scroll, &mut status, &mut input, &mut mouse_enabled, &mut guard, tx.clone()).await;
+                                        let handled = handle_command(&text, &mut current_root, &mut scroll, &mut status, &mut input, &mut mouse_enabled, &mut guard, tx.clone(), &mut active_picker).await;
                                         if handled == "quit" { break; }
                                         if let Some(prompt) = handled.strip_prefix("submit:") {
                                             let prompt = prompt.to_string();
@@ -683,7 +941,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             (KeyCode::Char('v'), m) if m.contains(KeyModifiers::CONTROL) && input.mode == super::input::InputMode::ViNormal => {
                                 input.mode = super::input::InputMode::ViVisualBlock;
                             }
-                            (KeyCode::Char('v'), m) if m.contains(KeyModifiers::CONTROL) => {
+                            (KeyCode::Char('v'), m) if m.contains(KeyModifiers::CONTROL) && !matches!(input.mode, super::input::InputMode::ViNormal | super::input::InputMode::ViVisualBlock) => {
                                 match crate::clipboard::paste_image(4_000_000) {
                                     Ok(Some((mime, bytes))) => {
                                         let token = format!("[Image #{next_image}]");
@@ -743,9 +1001,9 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             (KeyCode::Home, _) => input.cursor = 0,
                             (KeyCode::End, _) => input.cursor = input.text.len(),
                             (KeyCode::Char('p'), m) if m.contains(KeyModifiers::ALT) => {
-                                input.text = "/model ".into();
-                                input.cursor = input.text.len();
-                                status = "type a model name, or use /model to inspect the current one".into();
+                                let cfg = crate::session::load_config(&current_root).unwrap_or_else(|_| json!({}));
+                                active_picker = Some(model_picker(cfg.get("model").and_then(Value::as_str).unwrap_or("")));
+                                status = "choose a model".into();
                             }
                             (KeyCode::Up, m) if m.contains(KeyModifiers::ALT) => scroll.scroll = scroll.scroll.saturating_add(10),
                             (KeyCode::Down, m) if m.contains(KeyModifiers::ALT) => scroll.scroll = scroll.scroll.saturating_sub(10),
@@ -773,6 +1031,10 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                         }
                     }
                     Event::Paste(text) => {
+                        if let Some(active) = active_picker.as_mut() {
+                            active.picker.insert_query(&text);
+                            continue;
+                        }
                         let trimmed = text.trim().trim_matches('\'').trim_matches('"').replace("\\ ", " ");
                         let path = PathBuf::from(&trimmed);
                         let image_ext = path.extension().and_then(|e| e.to_str()).map(|e| ["png","jpg","jpeg","gif","webp"].contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false);
@@ -895,6 +1157,7 @@ async fn handle_command(
     mouse_enabled: &mut bool,
     guard: &mut TerminalGuard,
     notice_tx: tokio::sync::mpsc::UnboundedSender<AgentMsg>,
+    active_picker: &mut Option<ActivePicker>,
 ) -> String {
     let aliased;
     let text = if text.starts_with("/clear") {
@@ -908,9 +1171,10 @@ async fn handle_command(
     };
     let (name, args) = crate::commands::split_unicode(text);
     if name == "/" {
-        for (n, d) in crate::commands::MENU {
-            scroll.push(Line::from(format!("{n:<12} {d}")));
-        }
+        *active_picker = Some(ActivePicker {
+            picker: super::picker::Picker::commands(),
+            action: PickerAction::Command,
+        });
         return String::new();
     }
     match name.as_str() {
@@ -985,7 +1249,7 @@ async fn handle_command(
                 .unwrap_or_else(|| json!({}));
             if args.is_empty() {
                 let current = raw.get("model").and_then(Value::as_str).unwrap_or("");
-                scroll.push(Line::from(format!("model: {current}; use /model NAME")));
+                *active_picker = Some(model_picker(current));
             } else {
                 let current_merged =
                     crate::session::load_config(root).unwrap_or_else(|_| json!({}));
@@ -1055,14 +1319,11 @@ async fn handle_command(
             }
         }
         "/theme" => {
-            let mode = if args.is_empty() {
-                "auto"
-            } else {
-                args.as_str()
-            };
-            if ["auto", "dark", "light"].contains(&mode) {
-                let _ = crate::config::save_setting("theme", json!(mode));
-                *status = format!("theme preference saved: {mode}; restart to repaint fully");
+            if args.is_empty() {
+                *active_picker = Some(theme_picker());
+            } else if ["auto", "dark", "light"].contains(&args.as_str()) {
+                let _ = crate::config::save_setting("theme", json!(args));
+                *status = format!("theme preference saved: {args}; restart to repaint fully");
             } else {
                 *status = "use /theme auto, /theme dark or /theme light".into();
             }
@@ -1115,15 +1376,11 @@ async fn handle_command(
                 .and_then(|c| c.get("workdir").and_then(Value::as_str).map(str::to_string))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            let skills = crate::commands::skills_list(&cwd);
-            if skills.is_empty() {
+            let picker = skills_picker(&cwd);
+            if picker.picker.items.is_empty() {
                 scroll.push(Line::from("no skills found"));
-            }
-            for (name, desc, path) in skills {
-                scroll.push(Line::from(format!(
-                    "{name:<20} {desc} ({})",
-                    path.display()
-                )));
+            } else {
+                *active_picker = Some(picker);
             }
         }
         "/mcp" => {
@@ -1131,9 +1388,8 @@ async fn handle_command(
             if args.is_empty() {
                 if servers.is_empty() {
                     scroll.push(Line::from("no MCP servers configured"));
-                }
-                for (name, _) in servers {
-                    scroll.push(Line::from(format!("MCP server: {name}")));
+                } else {
+                    *active_picker = Some(mcp_picker());
                 }
             } else {
                 match crate::mcp::tools(&args, None).await {
@@ -1185,17 +1441,21 @@ async fn handle_command(
                 .and_then(|c| c.get("workdir").and_then(Value::as_str).map(str::to_string))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            let query = if args.is_empty() {
-                None
-            } else {
-                Some(args.as_str())
-            };
-            match crate::session::find(query, &cwd) {
-                Ok(new) => {
-                    *root = new;
-                    scroll.push(Line::from(format!("[resumed {}]", root.display())));
+            if args.is_empty() {
+                let picker = resume_picker(&cwd);
+                if picker.picker.items.is_empty() {
+                    *status = "no sessions for this directory".into();
+                } else {
+                    *active_picker = Some(picker);
                 }
-                Err(e) => *status = format!("resume failed: {e}"),
+            } else {
+                match crate::session::find(Some(args.as_str()), &cwd) {
+                    Ok(new) => {
+                        *root = new;
+                        scroll.push(Line::from(format!("[resumed {}]", root.display())));
+                    }
+                    Err(e) => *status = format!("resume failed: {e}"),
+                }
             }
         }
         "/login" => {

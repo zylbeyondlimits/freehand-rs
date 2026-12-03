@@ -441,3 +441,77 @@ fn scrollback_is_memory_bounded_and_copy_preserves_indentation() {
     one.push_text("  indented\n\tTabbed");
     assert_eq!(one.copy_text(), "  indented\n\tTabbed");
 }
+
+#[test]
+fn picker_filters_navigates_and_accepts_pasted_queries() {
+    let mut picker = freehand::tui::picker::Picker::new(
+        "Test",
+        vec![
+            ("alpha".to_string(), "first".to_string()),
+            ("beta".to_string(), "second".to_string()),
+            ("alphabet".to_string(), "third".to_string()),
+        ],
+    );
+    picker.move_down();
+    assert_eq!(picker.choose().as_deref(), Some("beta"));
+    picker.insert_query("alpha");
+    assert_eq!(picker.filtered().len(), 2);
+    assert_eq!(picker.choose().as_deref(), Some("alpha"));
+    picker.move_down();
+    assert_eq!(picker.choose().as_deref(), Some("alphabet"));
+    picker.backspace();
+    picker.insert_query("beta\npasted");
+    assert!(
+        picker.filtered().is_empty(),
+        "pasted text is treated as filter input without submitting"
+    );
+}
+
+fn flattened(lines: &[ratatui::text::Line<'static>]) -> String {
+    lines
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn markdown_preserves_nested_fences_tables_and_multiparagraph_lists() {
+    let md = "before\n\n````rust\nfn outer() {\n```\ninner fence stays literal\n```\n}\n````\n\n| Name | Value |\n|-----|------:|\n| alpha | 1 |\n\n- first paragraph\n\n  second paragraph\n\n  - nested item\n";
+    let lines = freehand::tui::markdown::render_markdown(md, 100);
+    let flat = flattened(&lines);
+    assert!(flat.contains("fn outer() {"), "{flat}");
+    assert!(
+        flat.contains("```\ninner fence stays literal\n```"),
+        "nested fence was not preserved: {flat}"
+    );
+    assert!(
+        flat.contains("Name") && flat.contains("alpha") && flat.contains('|'),
+        "table missing: {flat}"
+    );
+    assert!(flat.contains("• first paragraph"), "list missing: {flat}");
+    assert!(
+        flat.contains("  second paragraph"),
+        "multi-paragraph list indentation missing: {flat}"
+    );
+    assert!(flat.contains("nested item"), "nested list missing: {flat}");
+    let code_line = lines
+        .iter()
+        .find(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+                .contains("fn outer")
+        })
+        .unwrap();
+    assert!(
+        code_line.spans.len() > 1,
+        "syntect did not produce highlighted spans"
+    );
+}

@@ -364,8 +364,29 @@ pub async fn run_print(cli: &Cli) -> Result<i32> {
     }
 }
 
+fn ask_trust_once() {
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    if crate::session::trust(&cwd).is_some() {
+        return;
+    }
+    eprint!(
+        "Freehand can read project guidance files (AGENTS.md/CLAUDE.md) in {}. Trust this folder? [y/N] ",
+        cwd.display()
+    );
+    use std::io::Write;
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_ok() {
+        let yes = matches!(answer.trim(), "y" | "Y" | "yes");
+        let _ = crate::session::set_trust(&cwd, yes);
+    }
+}
+
 async fn run_interactive(cli: &Cli) -> Result<i32> {
     validate_overrides(cli)?;
+    ask_trust_once();
     let task = cli.message.clone().unwrap_or_default();
     let root = select_session(cli, &task, false).await?;
     apply_cli_overrides(&root, &overrides(cli))?;
@@ -591,7 +612,12 @@ async fn list_models_live(provider: Option<String>) -> Result<Vec<(String, Strin
             }
         })
         .unwrap_or_else(|| provider_impl.api_key_env().to_string());
-    let url = format!("{}/models", base.trim_end_matches('/'));
+    let trimmed = base.trim_end_matches('/');
+    let url = if name == crate::config::ANTHROPIC && !trimmed.ends_with("/v1") {
+        format!("{trimmed}/v1/models")
+    } else {
+        format!("{trimmed}/models")
+    };
     let client = reqwest::Client::new();
     let mut req = client.get(&url).timeout(std::time::Duration::from_secs(20));
     let chatgpt = name == crate::config::RESPONSES
@@ -702,6 +728,7 @@ async fn cmd_mcp(cmd: McpCmd) -> Result<i32> {
             persistent,
             command,
         } => {
+            let _lock = crate::config::settings_lock()?;
             let mut settings = crate::config::read_settings()?;
             let entry = if let Some(url) = url {
                 let mut h = serde_json::Map::new();
@@ -741,6 +768,7 @@ async fn cmd_mcp(cmd: McpCmd) -> Result<i32> {
             println!("added MCP server {name}");
         }
         McpCmd::Remove { name } => {
+            let _lock = crate::config::settings_lock()?;
             let mut settings = crate::config::read_settings()?;
             if let Some(map) = settings
                 .get_mut("mcp_servers")

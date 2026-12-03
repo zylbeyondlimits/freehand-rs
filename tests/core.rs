@@ -774,7 +774,12 @@ fn scrollback_scrolls_up_inside_multiline_blocks() {
     let bottom: Vec<String> = sb
         .visible_lines(80, 2)
         .iter()
-        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
         .collect();
     assert_eq!(bottom, vec!["tail1".to_string(), "tail2".to_string()]);
     // Scrolling up one line must reveal tail1's predecessor, not duplicate the bottom.
@@ -782,7 +787,12 @@ fn scrollback_scrolls_up_inside_multiline_blocks() {
     let up: Vec<String> = sb
         .visible_lines(80, 2)
         .iter()
-        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
         .collect();
     assert_eq!(up, vec!["line5".to_string(), "tail1".to_string()]);
     // Deep into the multi-line block: lines 3-4 of the first block.
@@ -790,7 +800,12 @@ fn scrollback_scrolls_up_inside_multiline_blocks() {
     let deep: Vec<String> = sb
         .visible_lines(80, 2)
         .iter()
-        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
         .collect();
     assert_eq!(deep, vec!["line3".to_string(), "line4".to_string()]);
 }
@@ -839,7 +854,17 @@ fn gateway_route_assigns_provider_families() {
             .to_string()
     };
     assert_eq!(route("claude-opus-5-5"), "anthropic");
-    for m in ["glm-5", "minimax-m2", "mistral-large", "grok-4", "deepseek-v4", "qwen3", "kimi-k3", "gemini-3-pro", "llama-4"] {
+    for m in [
+        "glm-5",
+        "minimax-m2",
+        "mistral-large",
+        "grok-4",
+        "deepseek-v4",
+        "qwen3",
+        "kimi-k3",
+        "gemini-3-pro",
+        "llama-4",
+    ] {
         assert_eq!(route(m), "openai-chat", "{m}");
     }
     for m in ["gpt-5", "o1", "o3-mini", "o4-mini", "codex-mini"] {

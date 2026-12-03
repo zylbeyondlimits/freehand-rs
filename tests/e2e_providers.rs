@@ -257,7 +257,10 @@ async fn anthropic_streams_deltas_and_survives_midturn_transcript_shrink() {
     ));
 }
 
-fn serve_raw(count: usize, respond: impl Fn(usize) -> (String, String) + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
+fn serve_raw(
+    count: usize,
+    respond: impl Fn(usize) -> (String, String) + Send + 'static,
+) -> (String, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let join = std::thread::spawn(move || {
@@ -283,7 +286,10 @@ fn serve_raw(count: usize, respond: impl Fn(usize) -> (String, String) + Send + 
 #[serial_test::serial]
 async fn permanent_400_terminates_instead_of_looping_forever() {
     let (base, join) = serve_raw(16, |_| {
-        ("400 Bad Request".into(), json!({"error":{"message":"invalid: permanently broken"}}).to_string())
+        (
+            "400 Bad Request".into(),
+            json!({"error":{"message":"invalid: permanently broken"}}).to_string(),
+        )
     });
     let home = tempfile::tempdir().unwrap();
     unsafe {
@@ -298,7 +304,8 @@ async fn permanent_400_terminates_instead_of_looping_forever() {
     )
     .unwrap();
     let mut agent = run_agent(&root).await;
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), agent.run(Some(4))).await;
+    let outcome =
+        tokio::time::timeout(std::time::Duration::from_secs(20), agent.run(Some(4))).await;
     assert!(outcome.is_ok(), "run must terminate, not loop forever");
     assert!(outcome.unwrap().is_err(), "permanent 400 is an error");
     drop(join);

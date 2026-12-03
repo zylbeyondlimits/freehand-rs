@@ -6,6 +6,19 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+async fn idle_next(
+    stream: &mut (
+             impl futures_util::Stream<Item = std::result::Result<bytes::Bytes, reqwest::Error>> + Unpin
+         ),
+    idle_ms: u64,
+) -> Option<std::result::Result<bytes::Bytes, String>> {
+    // A stalled stream must not hang the turn forever; the idle timeout resets on every chunk.
+    match tokio::time::timeout(std::time::Duration::from_millis(idle_ms), stream.next()).await {
+        Ok(item) => item.map(|r| r.map_err(|e| e.to_string())),
+        Err(_) => Some(Err(format!("stream idle for {idle_ms} ms"))),
+    }
+}
+
 pub struct ChatProvider;
 
 fn client() -> &'static reqwest::Client {
@@ -761,7 +774,15 @@ impl ChatProvider {
             let mut saw_any = false;
             let mut dec = SseDecoder::new();
             let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
+            while let Some(chunk) = idle_next(
+                &mut stream,
+                req.cfg
+                    .get("stream_idle_timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(300_000),
+            )
+            .await
+            {
                 if req.cancel.is_cancelled() {
                     return Err(ProviderError::Cancelled);
                 }

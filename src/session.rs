@@ -39,6 +39,52 @@ pub fn first_user_text(text: &str) -> String {
     s
 }
 
+fn project_key(cwd: &Path) -> String {
+    let canonical = crate::fs_util::canonicalize(cwd);
+    let git = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(&canonical)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout);
+    if let Some(out) = git {
+        let root = String::from_utf8_lossy(&out).trim().to_string();
+        if !root.is_empty() {
+            return root;
+        }
+    }
+    canonical.to_string_lossy().into_owned()
+}
+
+pub fn set_trust(cwd: &Path, trusted: bool) -> Result<()> {
+    let _lock = crate::config::settings_lock()?;
+    let mut settings = crate::config::read_settings()?;
+    if settings.get("projects").is_none() {
+        settings["projects"] = json!({});
+    }
+    let key = project_key(cwd);
+    settings["projects"][&key] = json!(if trusted { "trusted" } else { "untrusted" });
+    crate::config::write_settings(&settings)
+}
+
+/// The person's recorded trust decision for this project (`projects` in settings):
+/// true/false once decided, None while undecided. Undecided folders are not given
+/// project-file trust implicitly.
+pub fn trust(cwd: &Path) -> Option<bool> {
+    let projects = crate::config::load_settings();
+    let key = project_key(cwd);
+    match projects
+        .get("projects")
+        .and_then(|p| p.get(&key))
+        .and_then(Value::as_str)
+    {
+        Some("trusted") => Some(true),
+        Some("untrusted") => Some(false),
+        _ => None,
+    }
+}
+
 pub fn context_block(cwd: &Path, trusted: bool) -> String {
     let os = std::env::consts::OS;
     let date = chrono::Local::now().format("%Y-%m-%d");
@@ -301,7 +347,10 @@ pub fn create(cwd: &Path, task: &str, interactive: bool, overrides: &Value) -> R
         cfg["workdir"] = json!(cwd.to_string_lossy())
     }
     fs_util::atomic_write_json(&root.join("config.json"), &cfg)?;
-    let task_text = format!("{}{}", context_block(cwd, true), task);
+    // Project files are only trusted when the person said so for this folder; undecided
+    // interactive sessions are asked in the TUI, headless runs default to untrusted.
+    let trusted = trust(cwd).unwrap_or(false);
+    let task_text = format!("{}{}", context_block(cwd, trusted), task);
     fs_util::atomic_write_text(&root.join("task.md"), &task_text)?;
     let provider = crate::providers::get(cfg.get("provider").and_then(Value::as_str));
     let first = provider.user(&[json!({"type":"input_text","text":task_text})]);

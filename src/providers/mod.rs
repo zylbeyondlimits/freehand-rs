@@ -159,7 +159,13 @@ pub trait Provider: Send + Sync {
     fn add_note(&self, items: &mut Vec<Value>, text: &str) {
         items.push(self.note(text));
     }
-    fn add_note_for_model(&self, items: &mut Vec<Value>, text: &str, _model: &str, _api_base: &str) {
+    fn add_note_for_model(
+        &self,
+        items: &mut Vec<Value>,
+        text: &str,
+        _model: &str,
+        _api_base: &str,
+    ) {
         self.add_note(items, text);
     }
     fn tool_result(&self, call_id: &str, output: &str) -> Value;

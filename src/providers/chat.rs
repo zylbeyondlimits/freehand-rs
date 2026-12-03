@@ -402,6 +402,17 @@ pub fn to_chat(
 }
 
 impl ChatProvider {
+    /// `x-session-id` always: OpenAI-compatible gateways (LiteLLM, vLLM, local proxies) key
+    /// their KV affinity on it. `session_id` as well for proxies that mirror the Responses
+    /// header — except on OpenRouter, which rejects or strips unknown headers.
+    pub fn affinity_header_plan(host: &str) -> Vec<&'static str> {
+        let mut out = vec!["x-session-id"];
+        if !host.contains("openrouter.ai") {
+            out.push("session_id");
+        }
+        out
+    }
+
     pub fn body(req: &ProviderRequest) -> Value {
         let cfg = &req.cfg;
         let h = host(cfg);
@@ -689,19 +700,11 @@ impl Provider for ChatProvider {
             );
         }
         if super::prompt_cache_enabled(&cfg) {
-            // OpenAI-compatible gateways (LiteLLM, vLLM, local proxies) key their KV affinity
-            // on x-session-id; session_id is the same signal for proxies that mirror the
-            // Responses header. OpenRouter rejects or strips unknown headers, so it only
-            // gets the portable one.
             let canonical = super::canonical_session_id(&req.session_id);
-            if let Ok(v) = canonical.parse() {
-                headers.insert("x-session-id", v);
-            }
-            let host = super::api_host(base);
-            if !host.contains("openrouter.ai")
-                && let Ok(v) = canonical.parse()
-            {
-                headers.insert("session_id", v);
+            for name in Self::affinity_header_plan(&super::api_host(base)) {
+                if let Ok(v) = canonical.parse() {
+                    headers.insert(name, v);
+                }
             }
         }
         let mut body = Self::body(&req);

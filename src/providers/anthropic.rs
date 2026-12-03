@@ -79,6 +79,16 @@ impl AnthropicProvider {
         }
     }
 
+    /// `x-session-id` always; `session_id` as well on gateways/proxies. api.anthropic.com
+    /// itself ignores the second.
+    pub fn affinity_header_plan(host: &str) -> Vec<&'static str> {
+        let mut out = vec!["x-session-id"];
+        if host != "api.anthropic.com" {
+            out.push("session_id");
+        }
+        out
+    }
+
     pub fn sendable(items: &[Value]) -> Vec<Value> {
         let mut out = Vec::new();
         for it in items {
@@ -529,14 +539,10 @@ impl Provider for AnthropicProvider {
         }
         if super::prompt_cache_enabled(&cfg) {
             let canonical = super::canonical_session_id(&req.session_id);
-            if let Ok(v) = canonical.parse() {
-                headers.insert("x-session-id", v);
-            }
-            // api.anthropic.com ignores session_id; gateways key their affinity on it.
-            if super::api_host(base) != "api.anthropic.com"
-                && let Ok(v) = canonical.parse()
-            {
-                headers.insert("session_id", v);
+            for name in Self::affinity_header_plan(&super::api_host(base)) {
+                if let Ok(v) = canonical.parse() {
+                    headers.insert(name, v);
+                }
             }
         }
         let response = client()

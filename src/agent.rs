@@ -322,8 +322,15 @@ impl Agent {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            self.provider
-                .add_note_for_model(&mut self.transcript.items, &note, &model, self.config.get("api_base").and_then(Value::as_str).unwrap_or(""));
+            self.provider.add_note_for_model(
+                &mut self.transcript.items,
+                &note,
+                &model,
+                self.config
+                    .get("api_base")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
         }
     }
 
@@ -523,8 +530,15 @@ impl Agent {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                self.provider
-                    .add_note_for_model(&mut self.transcript.items, &wrapped, &model, self.config.get("api_base").and_then(Value::as_str).unwrap_or(""));
+                self.provider.add_note_for_model(
+                    &mut self.transcript.items,
+                    &wrapped,
+                    &model,
+                    self.config
+                        .get("api_base")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                );
                 // Move the summary before the retained suffix rather than after it.
                 let note = self.transcript.items.pop().unwrap();
                 self.transcript.items.insert(0, note);

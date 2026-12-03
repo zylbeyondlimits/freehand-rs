@@ -120,10 +120,20 @@ fn anthropic_wire_body_matches_native_messages_contract() {
         steerable_interface: false,
     };
     let body = freehand::providers::anthropic::AnthropicProvider::body(&req);
-    assert_eq!(body.get("system").and_then(Value::as_str), Some("prompt"));
+    // Block-level cache_control: the system prompt rides as a marked text block, the last
+    // tool entry carries the other fixed breakpoint, and no top-level field survives.
+    assert!(body.get("cache_control").is_none());
     assert_eq!(
-        body.get("cache_control")
-            .and_then(|c| c.get("type"))
+        body.pointer("/system/0/text").and_then(Value::as_str),
+        Some("prompt")
+    );
+    assert_eq!(
+        body.pointer("/system/0/cache_control/type")
+            .and_then(Value::as_str),
+        Some("ephemeral")
+    );
+    assert_eq!(
+        body.pointer("/tools/0/cache_control/type")
             .and_then(Value::as_str),
         Some("ephemeral")
     );
@@ -183,8 +193,11 @@ fn anthropic_marks_prior_request_end_as_cache_breakpoint() {
         json!({"role":"assistant","content":[{"type":"text","text":"two"}]}),
         json!({"role":"user","content":[{"type":"text","text":"three"}]}),
     ];
-    let points = freehand::providers::anthropic::AnthropicProvider::cache_points(&[2], &messages);
-    assert_eq!(points, vec![1]);
+    // The tail of the current request is always a candidate now: with room for two
+    // breakpoints both the historical end and the current tail are marked.
+    let points =
+        freehand::providers::anthropic::AnthropicProvider::cache_points(&[2], &messages, 2);
+    assert_eq!(points, vec![1, 2]);
     let marked =
         freehand::providers::anthropic::AnthropicProvider::mark_cache_points(&messages, &points);
     assert_eq!(
@@ -193,5 +206,13 @@ fn anthropic_marks_prior_request_end_as_cache_breakpoint() {
             .and_then(Value::as_str),
         Some("ephemeral")
     );
-    assert!(marked[2].pointer("/content/0/cache_control").is_none());
+    assert_eq!(
+        marked[2]
+            .pointer("/content/0/cache_control/type")
+            .and_then(Value::as_str),
+        Some("ephemeral")
+    );
+    // A budget of one keeps only the freshest breakpoint: the current tail wins over history.
+    let tight = freehand::providers::anthropic::AnthropicProvider::cache_points(&[2], &messages, 1);
+    assert_eq!(tight, vec![2]);
 }

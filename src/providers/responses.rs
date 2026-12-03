@@ -119,6 +119,16 @@ impl ResponsesProvider {
         body
     }
 
+    /// `session_id` always; `x-session-id` as well on gateways/proxies, which key their
+    /// affinity on it. api.openai.com itself only reads the first.
+    pub fn affinity_header_plan(host: &str) -> Vec<&'static str> {
+        let mut out = vec!["session_id"];
+        if host != "api.openai.com" {
+            out.push("x-session-id");
+        }
+        out
+    }
+
     fn steerable(req: &ProviderRequest) -> bool {
         let cfg = &req.cfg;
         let auto_setting = json!("auto");
@@ -688,15 +698,10 @@ impl Provider for ResponsesProvider {
         }
         if super::prompt_cache_enabled(&cfg) {
             let canonical = super::canonical_session_id(&req.session_id);
-            if let Ok(v) = canonical.parse() {
-                headers.insert("session_id", v);
-            }
-            // Gateways and proxies key their affinity on x-session-id; api.openai.com ignores it.
-            let host = super::api_host(base);
-            if host != "api.openai.com"
-                && let Ok(v) = canonical.parse()
-            {
-                headers.insert("x-session-id", v);
+            for name in Self::affinity_header_plan(&super::api_host(base)) {
+                if let Ok(v) = canonical.parse() {
+                    headers.insert(name, v);
+                }
             }
         }
         let body = Self::body(&req);

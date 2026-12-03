@@ -12,6 +12,8 @@ pub struct Snapshots {
     pub file: PathBuf,
 }
 
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
 pub const EXCLUDES: &[&str] = &[
     ".git/",
     "target/",
@@ -34,6 +36,15 @@ pub const EXCLUDES: &[&str] = &[
 
 impl Snapshots {
     pub fn new(session_root: &Path, workdir: &Path) -> Result<Self> {
+        let workdir = workdir
+            .canonicalize()
+            .unwrap_or_else(|_| workdir.to_path_buf());
+        if workdir == Path::new("/") || dirs::home_dir().is_some_and(|h| workdir == h) {
+            anyhow::bail!(
+                "snapshots are disabled when working directly in {}",
+                workdir.display()
+            );
+        }
         let key = format!(
             "{}-{}",
             workdir
@@ -48,7 +59,7 @@ impl Snapshots {
         Ok(Self {
             root: session_root.to_path_buf(),
             repo,
-            workdir: workdir.to_path_buf(),
+            workdir,
             file,
         })
     }
@@ -73,8 +84,41 @@ impl Snapshots {
         }
         Ok(())
     }
+    fn large_file_excludes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.workdir.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let Ok(rel) = path.strip_prefix(&self.workdir) else {
+                    continue;
+                };
+                let rels =
+                    rel.to_string_lossy().replace('\\', "/") + if path.is_dir() { "/" } else { "" };
+                if EXCLUDES.iter().any(|e| {
+                    (e.ends_with('/') && rels.starts_with(e.trim_end_matches('/')))
+                        || (!e.ends_with('/')
+                            && glob::Pattern::new(e).ok().is_some_and(|p| p.matches(&rels)))
+                }) {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                } else if entry
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() > MAX_FILE_BYTES)
+                {
+                    out.push(rels);
+                }
+            }
+        }
+        out
+    }
+
     fn write_index(&self) -> Result<()> {
         self.ensure()?;
+        let _guard = crate::fs_util::FileLock::lock(&self.repo.join("freehand.lock"))?;
         let mut args = vec![
             "--git-dir".into(),
             self.repo.to_string_lossy().into_owned(),
@@ -86,12 +130,14 @@ impl Snapshots {
             "core.quotePath=false".into(),
             "add".into(),
             "-A".into(),
-            "--force".into(),
             "--".into(),
             ".".into(),
         ];
         // git add has no --exclude option; exclusions are pathspecs and must follow `--`.
         for e in EXCLUDES {
+            args.push(format!(":(exclude){e}"));
+        }
+        for e in self.large_file_excludes() {
             args.push(format!(":(exclude){e}"));
         }
         let out = Command::new("git")

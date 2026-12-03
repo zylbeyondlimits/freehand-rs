@@ -47,12 +47,13 @@ impl Transcript {
         self.sha = fs_util::sha256_hex(&raw);
         self.saved_len = self.items.len();
         self.saved_bytes = raw.len();
-        if good && !self.edited_pending {
+        if good {
             fs_util::atomic_write_bytes(
                 &self.state_dir.join("transcript.last_good.json"),
                 &raw,
                 None,
             )?;
+            self.edited_pending = false;
         }
         Ok(raw)
     }

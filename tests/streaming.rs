@@ -178,3 +178,17 @@ async fn responses_websocket_completes_native_response() {
         Some(5)
     );
 }
+
+#[tokio::test]
+async fn chat_finish_reason_error_is_retryable_stream_failure() {
+    let payload =
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n\ndata: [DONE]\n\n"
+            .to_string();
+    let base = serve_once("text/event-stream", payload);
+    let provider = providers::chat::ChatProvider;
+    let err = provider.send(req(base, "openai-chat")).await.unwrap_err();
+    assert!(matches!(
+        err,
+        providers::ProviderError::StreamFailure { .. }
+    ));
+}

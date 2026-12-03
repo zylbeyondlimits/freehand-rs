@@ -173,3 +173,24 @@ fn default_environment_filter_removes_key_secret_token() {
     assert!(!filtered.contains_key("OPENAI_API_KEY"));
     assert_eq!(filtered.get("NORMAL_VAR").map(String::as_str), Some("y"));
 }
+
+#[test]
+fn completed_edited_turn_becomes_last_good() {
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("FREEHAND_HOME", home.path().join(".freehand"));
+    }
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join(".state")).unwrap();
+    let mut t = freehand::transcript::Transcript::new(root.path());
+    t.items
+        .push(serde_json::json!({"role":"user","content":"accepted"}));
+    t.save(true).unwrap();
+    t.edited_pending = true;
+    t.items
+        .push(serde_json::json!({"role":"assistant","content":"done"}));
+    t.save(true).unwrap();
+    let good = t.last_good_items().unwrap();
+    assert_eq!(good.len(), 2);
+    assert!(!t.edited_pending);
+}

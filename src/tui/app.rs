@@ -342,6 +342,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut next_image = 1usize;
     let mut next_paste = 1usize;
     let mut last_esc: Option<Instant> = None;
+    let mut history_query: Option<String> = None;
     if let Ok(mut agent_probe) = crate::transcript::Transcript::new(&current_root)
         .load_initial()
         .map(|_| ())
@@ -438,6 +439,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 }
                             }
                             (KeyCode::Enter, _) => {
+                                history_query = None;
                                 if let Some(mut text) = input.submit() {
                                     for (token, body) in pastes.drain() {
                                         if text.contains(&token) {
@@ -481,6 +483,29 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                     } else {
                                         if let Ok(mut q) = steer_inbox.lock() { q.push_back((text.clone(), images.clone())); }
                                         scroll.push(Line::from("[steering input queued]"));
+                                    }
+                                }
+                            }
+                            (KeyCode::Char('r'), m) if m.contains(KeyModifiers::CONTROL) => {
+                                if input.history.is_empty() {
+                                    status = "no history".into();
+                                } else {
+                                    let query = history_query.get_or_insert_with(|| input.text.clone()).clone();
+                                    let start = input.history_pos.unwrap_or(input.history.len());
+                                    let mut found = None;
+                                    for pos in (0..start).rev() {
+                                        if input.history[pos].contains(&query) {
+                                            found = Some(pos);
+                                            break;
+                                        }
+                                    }
+                                    if let Some(pos) = found.or_else(|| input.history.iter().rposition(|h| h.contains(&query))) {
+                                        input.history_pos = Some(pos);
+                                        input.text = input.history[pos].clone();
+                                        input.cursor = input.text.len();
+                                        status = format!("history search: {query}");
+                                    } else {
+                                        status = format!("no history match: {query}");
                                     }
                                 }
                             }
@@ -543,7 +568,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 }
                             }
                             (KeyCode::Char(c), _) if input.mode != super::input::InputMode::ViNormal && input.mode != super::input::InputMode::ViVisualBlock => input.insert(c),
-                            (KeyCode::Backspace, _) => input.backspace(),
+                            (KeyCode::Backspace, _) => { input.backspace(); history_query = None; },
                             (KeyCode::Left, _) => {
                                 input.cursor = input.text[..input.cursor].char_indices().next_back().map(|(i, _)| i).unwrap_or(0);
                             }

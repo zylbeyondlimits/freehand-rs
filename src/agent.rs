@@ -879,6 +879,11 @@ impl Agent {
         let result:Result<String>=async{
             while self.turn<limit {
                 if self.cancel.is_cancelled(){self.status="cancelled".into();anyhow::bail!("cancelled")}
+                if let Some(cap)=self.config.get("max_cost_usd").and_then(Value::as_f64)
+                    && cap>0.0 && self.cost_usd>=cap {
+                    self.status="stopped_max_cost".into();
+                    anyhow::bail!("max_cost_usd={cap} reached")
+                }
                 if let Some(edit)=self.transcript.load_if_edited()? {
                     if let Some(error)=&edit.error {
                         self.queue_note(format!("[harness] transcript.json was edited into invalid JSON and the last valid in-memory context was restored: {error}"));

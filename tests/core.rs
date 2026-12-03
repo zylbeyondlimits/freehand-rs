@@ -295,3 +295,70 @@ fn undo_restores_modified_and_added_files_and_drops_checkpoint() {
         .unwrap();
     assert_eq!(entries.as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn calltrace_memoizes_exact_serialized_item_hashes_across_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("session");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut trace = freehand::calltrace::CallTrace::new(&root).unwrap().unwrap();
+    let large = "x".repeat(1024 * 1024);
+    let body = json!({"model":"test","input":[{"role":"user","content":large}],"stream":true});
+    trace.record_request(&body, "input", 1, None).unwrap();
+    let first = trace.hash_computations();
+    assert_eq!(
+        first, 2,
+        "one item plus the request frame are hashed initially"
+    );
+    trace.record_request(&body, "input", 1, None).unwrap();
+    assert_eq!(
+        trace.hash_computations(),
+        first,
+        "unchanged prefix items must not be hashed again"
+    );
+}
+
+#[test]
+fn calltrace_startup_ignores_truncated_json_lines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("session");
+    std::fs::create_dir_all(&root).unwrap();
+    let trace_dir = root.parent().unwrap().join(".session.trace");
+    std::fs::create_dir_all(&trace_dir).unwrap();
+    std::fs::write(
+        trace_dir.join("requests.jsonl"),
+        "{\"kind\":\"request\",\"n\":1\n{\"kind\":\"note\"}\n",
+    )
+    .unwrap();
+    std::fs::write(trace_dir.join("blobs.jsonl"), "{\"h\":\"abc\",\"v\":1\n").unwrap();
+    let trace = freehand::calltrace::CallTrace::new(&root).unwrap().unwrap();
+    assert_eq!(
+        trace.request_n, 0,
+        "truncated request lines are not trusted as complete requests"
+    );
+}
+
+#[test]
+fn compaction_estimates_cjk_text_more_densely_than_ascii() {
+    let ascii = json!("a".repeat(400));
+    let cjk = json!("\u{4e2d}".repeat(400));
+    let ascii_tokens = freehand::compaction::estimate(&ascii);
+    let cjk_tokens = freehand::compaction::estimate(&cjk);
+    assert_eq!(ascii_tokens, 100);
+    assert!(
+        (250..=290).contains(&cjk_tokens),
+        "cjk estimate was {cjk_tokens}"
+    );
+}
+
+#[test]
+fn compaction_handles_missing_and_null_tool_call_ids() {
+    let items = vec![
+        json!({"type":"function_call","name":"bash","arguments":"{}"}),
+        json!({"type":"function_call_output","call_id":null,"output":"done"}),
+        json!({"role":"user","content":"next"}),
+    ];
+    let (calls, results) = freehand::compaction::calls_and_results(&items[0]);
+    assert!(calls.is_empty() && results.is_empty());
+    assert_eq!(freehand::compaction::choose_split(&items, 1000), 2);
+}

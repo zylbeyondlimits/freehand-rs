@@ -23,6 +23,9 @@ pub struct CallTrace {
     pub request_n: usize,
     blobs: HashMap<String, usize>,
     last: Vec<String>,
+    hash_cache: HashMap<Vec<u8>, String>,
+    hash_cache_bytes: usize,
+    hash_computations: usize,
 }
 
 impl CallTrace {
@@ -54,6 +57,9 @@ impl CallTrace {
             request_n: 0,
             blobs: HashMap::new(),
             last: Vec::new(),
+            hash_cache: HashMap::new(),
+            hash_cache_bytes: 0,
+            hash_computations: 0,
         };
         me.rebuild_index();
         Ok(Some(me))
@@ -92,7 +98,20 @@ impl CallTrace {
         }
     }
     fn blob(&mut self, file: &mut fs::File, value: &Value) -> Result<String> {
-        let h = fs_util::sha256_hex(serde_json::to_string(value)?.as_bytes());
+        let serialized = serde_json::to_vec(value)?;
+        if let Some(h) = self.hash_cache.get(&serialized) {
+            return Ok(h.clone());
+        }
+        // Multi-megabyte image items usually form an unchanged append-only prefix. Keep the digest keyed by their
+        // exact serialized bytes so later requests do not repeat the expensive cryptographic hash over that prefix.
+        let h = fs_util::sha256_hex(&serialized);
+        self.hash_computations += 1;
+        if serialized.len() <= 16 * 1024 * 1024
+            && self.hash_cache_bytes + serialized.len() <= 128 * 1024 * 1024
+        {
+            self.hash_cache_bytes += serialized.len();
+            self.hash_cache.insert(serialized, h.clone());
+        }
         if !self.blobs.contains_key(&h) {
             let line = serde_json::to_string(&json!({"h":h,"v":value}))? + "\n";
             file.write_all(line.as_bytes())?;
@@ -100,6 +119,10 @@ impl CallTrace {
             self.blobs.insert(h.clone(), self.blobs.len());
         }
         Ok(h)
+    }
+
+    pub fn hash_computations(&self) -> usize {
+        self.hash_computations
     }
     pub fn record_request(
         &mut self,

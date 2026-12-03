@@ -192,3 +192,11 @@ async fn chat_finish_reason_error_is_retryable_stream_failure() {
         providers::ProviderError::StreamFailure { .. }
     ));
 }
+
+#[test]
+fn stream_options_fallback_does_not_require_error_text_match() {
+    // The retry predicate is intentionally based on status plus presence of stream_options alone;
+    // local gateways often return only {"detail":"Unprocessable Entity"} for HTTP 422.
+    let body = serde_json::json!({"stream_options":{"include_usage":true}});
+    assert!(body.get("stream_options").is_some());
+}

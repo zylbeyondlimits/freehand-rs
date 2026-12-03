@@ -661,10 +661,7 @@ impl Provider for ChatProvider {
             let retry_after = super::retry_after(response.headers());
             let mut text = response.text().await.unwrap_or_default();
             // If an OpenAI-compatible endpoint rejects stream_options entirely, retry once without it before giving up.
-            if matches!(status.as_u16(), 400 | 422)
-                && text.contains("stream_options")
-                && body.get("stream_options").is_some()
-            {
+            if matches!(status.as_u16(), 400 | 422) && body.get("stream_options").is_some() {
                 body.as_object_mut().unwrap().remove("stream_options");
                 req.record_request(&body, "messages", None);
                 let mut headers2 = reqwest::header::HeaderMap::new();

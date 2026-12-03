@@ -233,9 +233,16 @@ fn model_picker(current: &str) -> ActivePicker {
             }
         }
     }
+    let mut ordered = Vec::new();
+    if !current.is_empty()
+        && let Some(pos) = rows.iter().position(|(m, _)| m == current)
+    {
+        ordered.push(rows.remove(pos));
+    }
     rows.sort();
+    ordered.extend(rows);
     ActivePicker {
-        picker: super::picker::Picker::new("Model — type to filter", rows),
+        picker: super::picker::Picker::new("Model — type to filter", ordered),
         action: PickerAction::Model,
     }
 }
@@ -414,12 +421,13 @@ fn rewind_picker(root: &Path) -> ActivePicker {
 }
 
 fn picker_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
-    let width = (area.width * 3 / 4).max(40).min(area.width);
+    // Freehand's pickers are full-width panels: no margin for scrollback glyphs to peek
+    // through, and the row marker/padding supplies the horizontal inset.
     let height = (area.height * 2 / 3).max(10).min(area.height);
     ratatui::layout::Rect {
-        x: (area.width.saturating_sub(width)) / 2,
+        x: 0,
         y: (area.height.saturating_sub(height)) / 2,
-        width,
+        width: area.width,
         height,
     }
 }
@@ -863,11 +871,11 @@ fn inline_menu(text: &str, files: &[PathBuf], max: usize) -> Vec<(String, String
             .iter()
             .filter(|(n, d)| {
                 q.is_empty()
-                    || n.to_ascii_lowercase().contains(&q)
+                    || n.trim_start_matches('/').to_ascii_lowercase().contains(&q)
                     || d.to_ascii_lowercase().contains(&q)
             })
             .take(max * 2)
-            .map(|(n, d)| (format!("/{n}"), d.to_string()))
+            .map(|(n, d)| (n.to_string(), d.to_string()))
             .collect();
     }
     if let Some(at) = text.rfind('@') {
@@ -2524,4 +2532,59 @@ async fn handle_command(
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_slash_menu_labels_carry_exactly_one_slash() {
+        for query in ["/", "/di", "/theme"] {
+            let rows = inline_menu(query, &[], 8);
+            assert!(!rows.is_empty(), "no rows for {query}");
+            for (label, _) in &rows {
+                assert!(label.starts_with('/'), "label {label} lost its slash");
+                assert!(!label.starts_with("//"), "double slash in {label}");
+            }
+        }
+        // `/di` must match /diff by name-without-slash
+        let rows = inline_menu("/di", &[], 8);
+        assert!(
+            rows.iter().any(|(l, _)| l == "/diff"),
+            "/diff missing for /di: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn model_picker_pins_current_model_first() {
+        let picker = model_picker("claude-sonnet-5");
+        assert_eq!(
+            picker.picker.items.first().map(|(m, _)| m.as_str()),
+            Some("claude-sonnet-5"),
+            "current model must lead the list: {:?}",
+            picker.picker.items.first()
+        );
+        // the rest stays sorted and the current model is not duplicated
+        let count = picker
+            .picker
+            .items
+            .iter()
+            .filter(|(m, _)| m == "claude-sonnet-5")
+            .count();
+        assert_eq!(count, 1, "current model duplicated");
+    }
+
+    #[test]
+    fn picker_area_spans_full_width() {
+        let area = ratatui::layout::Rect {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 40,
+        };
+        let popup = picker_area(area);
+        assert_eq!(popup.x, 0);
+        assert_eq!(popup.width, 120, "picker must clear the full width");
+    }
 }

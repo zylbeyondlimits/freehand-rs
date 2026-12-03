@@ -173,6 +173,27 @@ fn inline_slash_menu_filters_bracketed_paste_without_submitting() {
         !text.contains("unknown command"),
         "the paste must never submit the line: {text:?}"
     );
+    assert!(
+        !text.contains("//"),
+        "inline menu must never double the slash: {text:?}"
+    );
+}
+
+#[test]
+fn slash_menu_renders_single_slash_labels_and_tab_completes() {
+    // type `/`, verify `/diff` rows, Tab-complete the selection, confirm one slash in input
+    let (status, text) =
+        run_freehand_pty(&[(800, b"/"), (400, b"\t"), (300, b"\x1b"), (200, b"\x03")]);
+    assert!(status.success(), "status={status:?}");
+    let stripped = strip_ansi(&text);
+    assert!(
+        stripped.contains("/copy") || stripped.contains("/diff"),
+        "slash rows missing: {stripped:?}"
+    );
+    assert!(
+        !text.contains("//"),
+        "double slash must never render: {text:?}"
+    );
 }
 
 #[test]

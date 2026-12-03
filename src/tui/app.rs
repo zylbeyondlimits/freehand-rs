@@ -338,6 +338,9 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 }
                                 let _ = std::fs::remove_file(path);
                             }
+                            (KeyCode::Char('v'), m) if m.contains(KeyModifiers::CONTROL) && input.mode == super::input::InputMode::ViNormal => {
+                                input.mode = super::input::InputMode::ViVisualBlock;
+                            }
                             (KeyCode::Char('v'), m) if m.contains(KeyModifiers::CONTROL) => {
                                 match crate::clipboard::paste_image(4_000_000) {
                                     Ok(Some((mime, bytes))) => {

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::sync::CancellationToken;
@@ -557,52 +557,99 @@ async fn cmd_mcp(cmd: McpCmd) -> Result<i32> {
 
 async fn cmd_trace(request: Option<usize>, verify: bool, session: Option<String>) -> Result<i32> {
     let cwd = std::env::current_dir()?;
-    let dir = if let Some(s) = session {
-        let root = crate::session::find(Some(&s), &cwd)?;
-        crate::fs_util::freehand_home()
-            .join("trace")
-            .join(root.file_name().and_then(|n| n.to_str()).unwrap_or(&s))
+    let dir = if let Some(id) = session {
+        crate::session::find(Some(&id), &cwd)
+            .ok()
+            .and_then(|root| {
+                let name = root.file_name()?.to_str()?;
+                let t = crate::fs_util::freehand_home().join("trace").join(name);
+                t.join("requests.jsonl").exists().then_some(t)
+            })
+            .or_else(|| crate::calltrace::latest_trace(&cwd))
+            .context("session has no call trace")?
     } else {
-        crate::calltrace::latest_trace(&cwd).context("no calltrace found for this directory")?
+        crate::calltrace::latest_trace(&cwd).context("no session here has a call trace")?
     };
-    if verify {
-        let r = crate::calltrace::verify(&dir)?;
-        println!(
-            "{} of {} requests rebuild exactly as sent",
-            r.exact, r.total
-        );
-        return Ok(if r.exact == r.total { 0 } else { 1 });
+    let mut records = Vec::new();
+    let file = std::fs::File::open(dir.join("requests.jsonl"))?;
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(&line)?;
+        if v.get("kind").and_then(Value::as_str) == Some("request") {
+            records.push(v);
+        }
+    }
+    if records.is_empty() {
+        eprintln!("{} has no call trace", dir.display());
+        return Ok(1);
     }
     if let Some(n) = request {
-        use std::io::BufRead;
-        let f = std::fs::File::open(dir.join("requests.jsonl"))?;
-        for line in std::io::BufReader::new(f).lines() {
-            let v: Value = serde_json::from_str(&line?)?;
-            if v.get("kind").and_then(Value::as_str) == Some("request")
-                && v.get("n").and_then(Value::as_u64) == Some(n as u64)
-            {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(v.get("raw").unwrap_or(&v))?
-                );
-                return Ok(0);
-            }
-        }
-        bail!("request {n} not found")
+        let Some(rec) = records
+            .iter()
+            .find(|r| r.get("n").and_then(Value::as_u64) == Some(n as u64))
+        else {
+            eprintln!(
+                "No request {n}; this session has 1 to {}.",
+                records
+                    .iter()
+                    .filter_map(|r| r.get("n").and_then(Value::as_u64))
+                    .max()
+                    .unwrap_or(0)
+            );
+            return Ok(1);
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(rec.get("raw").unwrap_or(&Value::Null))?
+        );
+        return Ok(0);
     }
-    use std::io::BufRead;
-    let f = std::fs::File::open(dir.join("requests.jsonl"))?;
-    for line in std::io::BufReader::new(f).lines() {
-        let v: Value = serde_json::from_str(&line?)?;
-        if v.get("kind").and_then(Value::as_str) == Some("request") {
+    if verify {
+        let result = crate::calltrace::verify(&dir)?;
+        if result.bad.is_empty() {
             println!(
-                "request {} turn {} bytes {}",
-                v.get("n").and_then(Value::as_u64).unwrap_or(0),
-                v.get("turn").and_then(Value::as_u64).unwrap_or(0),
-                v.get("bytes").and_then(Value::as_u64).unwrap_or(0)
+                "{} of {} requests rebuild exactly as sent",
+                result.exact, result.total
+            );
+        } else {
+            println!(
+                "{} of {} requests rebuild exactly as sent; these do not: {}",
+                result.exact,
+                result.total,
+                result
+                    .bad
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
         }
+        return Ok(if result.bad.is_empty() { 0 } else { 1 });
     }
+    println!(
+        "{} · {} requests",
+        dir.file_name().and_then(|n| n.to_str()).unwrap_or("trace"),
+        records.len()
+    );
+    println!("{:>4}  {:>4}  {:>5}  bytes", "#", "turn", "items");
+    for rec in records {
+        println!(
+            "{:>4}  {:>4}  {:>5}  {}",
+            rec.get("n").and_then(Value::as_u64).unwrap_or(0),
+            rec.get("turn").and_then(Value::as_u64).unwrap_or(0),
+            rec.get("items")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0),
+            rec.get("bytes").and_then(Value::as_u64).unwrap_or(0)
+        );
+    }
+    println!(
+        "freehand trace ID --request N prints a request exactly as sent; --verify checks them all."
+    );
     Ok(0)
 }
 

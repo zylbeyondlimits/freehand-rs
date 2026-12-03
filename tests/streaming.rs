@@ -137,3 +137,44 @@ fn sse_is_only_accepted_for_event_stream_content_type() {
     assert!(!providers::sse::is_event_stream(Some("application/json")));
     assert!(!providers::sse::is_event_stream(Some("text/plain")));
 }
+
+#[tokio::test]
+async fn responses_websocket_completes_native_response() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let Some(Ok(Message::Text(create))) = ws.next().await else {
+            panic!("no response.create")
+        };
+        let create: Value = serde_json::from_str(&create).unwrap();
+        assert_eq!(
+            create.get("type").and_then(Value::as_str),
+            Some("response.create")
+        );
+        ws.send(Message::Text(
+            json!({"type":"response.created","response":{"id":"resp_ws"}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let item = json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"websocket ok"}]}});
+        ws.send(Message::Text(item.to_string())).await.unwrap();
+        ws.send(Message::Text(json!({"type":"response.completed","response":{"id":"resp_ws","status":"completed","output":[],"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":0},"output_tokens":2}}}).to_string())).await.unwrap();
+    });
+    let mut request = req(format!("http://127.0.0.1:{port}/v1"), "openai-responses");
+    request.cfg["mid_turn_steering"] = json!(true);
+    request.steerable_interface = true;
+    let provider = providers::responses::ResponsesProvider;
+    let resp = provider.send(request).await.unwrap();
+    let (_, _, text) = provider.digest(&resp, true);
+    assert_eq!(text, "websocket ok");
+    assert_eq!(
+        resp.get("usage")
+            .and_then(|u| u.get("input_tokens"))
+            .and_then(Value::as_u64),
+        Some(5)
+    );
+}

@@ -323,14 +323,16 @@ impl ResponsesProvider {
             u.set_password(None).ok();
             ws_url = u.to_string();
         }
-        let mut request = tokio_tungstenite::tungstenite::http::Request::builder()
-            .uri(&ws_url)
-            .body(())
-            .map_err(|e| ProviderError::Other(e.to_string()))?;
+        let uri: tokio_tungstenite::tungstenite::http::Uri = ws_url
+            .parse()
+            .map_err(|e| ProviderError::Other(format!("invalid WebSocket URI: {e}")))?;
+        let mut builder = tokio_tungstenite::tungstenite::ClientRequestBuilder::new(uri);
         for (k, v) in headers.iter() {
-            request.headers_mut().insert(k, v.clone());
+            if let Ok(value) = v.to_str() {
+                builder = builder.with_header(k.as_str().to_string(), value.to_string());
+            }
         }
-        let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        let (mut socket, _) = tokio_tungstenite::connect_async(builder)
             .await
             .map_err(|e| ProviderError::Network(format!("WebSocket connection failed ({e})")))?;
         let mut request_body = body.clone();

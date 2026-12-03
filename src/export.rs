@@ -1,11 +1,47 @@
 use anyhow::Result;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 pub struct Message {
     pub role: String,
     pub text: String,
     pub turn: usize,
+    pub images: Vec<String>,
+}
+
+fn image_urls(content: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in content.as_array().cloned().unwrap_or_default() {
+        match part.get("type").and_then(Value::as_str) {
+            Some("input_image") => {
+                if let Some(u) = part.get("image_url").and_then(Value::as_str) {
+                    out.push(u.to_string());
+                }
+            }
+            Some("image_url") => {
+                if let Some(u) = part
+                    .get("image_url")
+                    .and_then(|x| x.get("url"))
+                    .and_then(Value::as_str)
+                {
+                    out.push(u.to_string());
+                }
+            }
+            Some("image") => {
+                let source = part.get("source").cloned().unwrap_or_else(|| json!({}));
+                let media = source
+                    .get("media_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png");
+                let data = source.get("data").and_then(Value::as_str).unwrap_or("");
+                if !data.is_empty() {
+                    out.push(format!("data:{media};base64,{data}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 pub fn collect(items: &[Value]) -> Vec<Message> {
@@ -22,6 +58,7 @@ pub fn collect(items: &[Value]) -> Vec<Message> {
                         it.get("arguments").and_then(Value::as_str).unwrap_or("{}")
                     ),
                     turn,
+                    images: vec![],
                 })
             }
             Some("function_call_output") => out.push(Message {
@@ -32,6 +69,7 @@ pub fn collect(items: &[Value]) -> Vec<Message> {
                     .unwrap_or("")
                     .to_string(),
                 turn,
+                images: vec![],
             }),
             _ => {
                 let role = it.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -41,6 +79,7 @@ pub fn collect(items: &[Value]) -> Vec<Message> {
                         role: role.into(),
                         text,
                         turn,
+                        images: image_urls(it.get("content").unwrap_or(&Value::Null)),
                     })
                 }
             }
@@ -59,6 +98,9 @@ pub fn markdown(items: &[Value], title: &str) -> String {
             _ => "User",
         };
         out += &format!("## {label}\n\n{}\n\n", m.text);
+        for (n, _) in m.images.iter().enumerate() {
+            out += &format!("[Image #{}]\n\n", n + 1);
+        }
     }
     out
 }
@@ -77,9 +119,16 @@ pub fn html(items: &[Value], title: &str) -> String {
             esc(&m.role),
             esc(&m.text)
         );
+        for (n, url) in m.images.iter().enumerate() {
+            body += &format!(
+                "<img class=att alt=\"Image #{}\" src=\"{}\">",
+                n + 1,
+                esc(url)
+            );
+        }
     }
     format!(
-        "<!doctype html><meta charset=utf-8><title>{}</title><style>body{{font-family:-apple-system,sans-serif;max-width:900px;margin:2em auto}}pre{{white-space:pre-wrap;background:#f6f6f6;padding:1em;border-radius:8px}}.user pre{{background:#eef5ff}}</style><h1>{}</h1>{body}",
+        "<!doctype html><meta charset=utf-8><title>{}</title><style>body{{font-family:-apple-system,sans-serif;max-width:900px;margin:2em auto}}pre{{white-space:pre-wrap;background:#f6f6f6;padding:1em;border-radius:8px}}.att{{max-width:100%;border-radius:8px;margin:.5em 0}}.user pre{{background:#eef5ff}}</style><h1>{}</h1>{body}",
         esc(title),
         esc(title)
     )
@@ -106,6 +155,22 @@ pub fn export(root: &Path, format: &str, output: Option<PathBuf>) -> Result<Path
             ))
     });
     crate::fs_util::atomic_write_text(&path, &text)?;
+    Ok(path)
+}
+
+pub fn store_image(root: &Path, mime: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let folder = root.join("images");
+    std::fs::create_dir_all(&folder)?;
+    let ext = match mime {
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "image/gif" => ".gif",
+        "image/webp" => ".webp",
+        _ => ".bin",
+    };
+    let n = std::fs::read_dir(&folder).map(|rd| rd.count()).unwrap_or(0) + 1;
+    let path = folder.join(format!("{n:04}{ext}"));
+    crate::fs_util::atomic_write_bytes(&path, bytes, None)?;
     Ok(path)
 }
 

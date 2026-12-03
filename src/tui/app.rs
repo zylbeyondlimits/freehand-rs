@@ -133,6 +133,18 @@ async fn run_turn(
         if images.is_empty() {
             agent.append_user(&text);
         } else {
+            use base64::Engine;
+            for image in &images {
+                if let Some(url) = image.get("image_url").and_then(Value::as_str)
+                    && let Some((meta, data)) = url.split_once(',')
+                    && let Some(mime) = meta
+                        .strip_prefix("data:")
+                        .and_then(|m| m.strip_suffix(";base64"))
+                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data)
+                {
+                    let _ = crate::export::store_image(&root, mime, &bytes);
+                }
+            }
             let mut parts = vec![json!({"type":"input_text","text":text})];
             parts.extend(images);
             agent.append_user_parts(parts);

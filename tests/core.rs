@@ -252,3 +252,19 @@ fn custom_commands_expand_unicode_whitespace_arguments() {
     assert_eq!(name, "/copy");
     assert_eq!(args, "code\u{3000}2");
 }
+
+#[test]
+fn export_preserves_provider_native_images_and_stores_capped_files() {
+    let root = tempfile::tempdir().unwrap();
+    let png = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        b"\x89PNG\r\n\x1a\nabc",
+    );
+    let items = vec![
+        serde_json::json!({"type":"message","role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","image_url":format!("data:image/png;base64,{png}")}]}),
+    ];
+    let html = freehand::export::html(&items, "t");
+    assert!(html.contains("data:image/png;base64,"));
+    let stored = freehand::export::store_image(root.path(), "image/png", b"abc").unwrap();
+    assert_eq!(std::fs::read(stored).unwrap(), b"abc");
+}

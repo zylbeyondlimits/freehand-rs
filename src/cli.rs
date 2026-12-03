@@ -301,6 +301,7 @@ pub async fn run_print(cli: &Cli) -> Result<i32> {
         }
     });
     let result = agent.run(None).await;
+    let agent_status = agent.status.clone();
     let snapshot_result = crate::snapshots::finish_for(&root);
     let meta_result = crate::session::update_meta(&root, &agent);
     drop(agent);
@@ -328,12 +329,16 @@ pub async fn run_print(cli: &Cli) -> Result<i32> {
             if cli.json {
                 println!(
                     "{}",
-                    json!({"type":"result","status":"error","summary":msg,"session":root})
+                    json!({"type":"result","status":agent_status,"summary":msg,"session":root})
                 )
             } else {
                 eprintln!("{msg}")
             }
-            Ok(if msg == "cancelled" { 130 } else { 1 })
+            Ok(if agent_status == "cancelled" || msg == "cancelled" {
+                130
+            } else {
+                1
+            })
         }
     }
 }

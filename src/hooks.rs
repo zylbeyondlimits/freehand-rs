@@ -88,12 +88,40 @@ impl HookRunner {
             };
             let shell = crate::bash::modern_bash();
             let mut command = Command::new(shell);
+            let stdout_file = match tempfile::NamedTempFile::new() {
+                Ok(f) => f,
+                Err(e) => {
+                    outputs.push(format!("hook output capture failed: {e}"));
+                    continue;
+                }
+            };
+            let stderr_file = match tempfile::NamedTempFile::new() {
+                Ok(f) => f,
+                Err(e) => {
+                    outputs.push(format!("hook output capture failed: {e}"));
+                    continue;
+                }
+            };
+            let stdout_copy = match stdout_file.reopen() {
+                Ok(f) => f,
+                Err(e) => {
+                    outputs.push(format!("hook output capture failed: {e}"));
+                    continue;
+                }
+            };
+            let stderr_copy = match stderr_file.reopen() {
+                Ok(f) => f,
+                Err(e) => {
+                    outputs.push(format!("hook output capture failed: {e}"));
+                    continue;
+                }
+            };
             command
                 .args(["-lc", &expanded])
                 .current_dir(&self.workdir)
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stdout(Stdio::from(stdout_copy))
+                .stderr(Stdio::from(stderr_copy))
                 .env_clear()
                 .envs(std::env::vars().collect::<HashMap<_, _>>());
             unsafe {
@@ -139,13 +167,17 @@ impl HookRunner {
             };
             let mut out = String::new();
             let mut err = String::new();
-            if let Some(mut so) = child.stdout.take() {
+            if let Ok(f) = stdout_file.reopen() {
                 use std::io::Read;
-                let _ = so.read_to_string(&mut out);
+                let mut buf = Vec::new();
+                let _ = f.take(256 * 1024).read_to_end(&mut buf);
+                out = String::from_utf8_lossy(&buf).into_owned();
             }
-            if let Some(mut se) = child.stderr.take() {
+            if let Ok(f) = stderr_file.reopen() {
                 use std::io::Read;
-                let _ = se.read_to_string(&mut err);
+                let mut buf = Vec::new();
+                let _ = f.take(256 * 1024).read_to_end(&mut buf);
+                err = String::from_utf8_lossy(&buf).into_owned();
             }
             let text = [out.trim(), err.trim()]
                 .into_iter()

@@ -46,6 +46,8 @@ pub enum Commands {
         service: Option<String>,
         #[arg(long)]
         key: Option<String>,
+        #[arg(long)]
+        new_account: bool,
     },
     Logout {
         service: Option<String>,
@@ -322,7 +324,7 @@ async fn run_interactive(cli: &Cli) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_login(service: Option<String>, key: Option<String>) -> Result<i32> {
+async fn cmd_login(service: Option<String>, key: Option<String>, new_account: bool) -> Result<i32> {
     let service = service.unwrap_or_else(|| "openai".into());
     if let Some(key) = key {
         let env = match service.as_str() {
@@ -348,21 +350,49 @@ fn cmd_login(service: Option<String>, key: Option<String>) -> Result<i32> {
         return Ok(0);
     }
     if service == "openai" {
-        println!(
-            "ChatGPT browser OAuth is not yet implemented in the native rewrite. Use `freehand login openai --key sk-...` or set OPENAI_API_KEY."
-        );
-        return Ok(2);
+        return match crate::auth::login(
+            new_account,
+            crate::auth::DEFAULT_PORT,
+            true,
+            std::time::Duration::from_secs(600),
+        )
+        .await
+        {
+            Ok((acct, first)) => {
+                let email = acct
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ChatGPT account");
+                println!(
+                    "signed in as {email}{}",
+                    if first { "" } else { " (updated sign-in)" }
+                );
+                Ok(0)
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                Ok(1)
+            }
+        };
     }
     println!("provide --key to save an API key");
     Ok(2)
 }
 
-fn cmd_logout(service: Option<String>) -> Result<i32> {
+async fn cmd_logout(service: Option<String>) -> Result<i32> {
     let store = crate::auth::Store::default();
     if service.is_none() {
         let _lock = store.lock()?;
+        let revoked = crate::auth::logout().await.unwrap_or(false);
         store.write(&json!({"active":null,"accounts":{},"api_keys":{}}))?;
-        println!("removed Freehand credentials");
+        println!(
+            "removed Freehand credentials{}",
+            if revoked {
+                ""
+            } else {
+                " (server revocation unconfirmed)"
+            }
+        );
         return Ok(0);
     }
     let s = service.unwrap();
@@ -576,8 +606,12 @@ pub async fn run() -> Result<i32> {
     let cli = Cli::parse();
     if let Some(cmd) = cli.command {
         return match cmd {
-            Commands::Login { service, key } => cmd_login(service, key),
-            Commands::Logout { service } => cmd_logout(service),
+            Commands::Login {
+                service,
+                key,
+                new_account,
+            } => cmd_login(service, key, new_account).await,
+            Commands::Logout { service } => cmd_logout(service).await,
             Commands::Status => {
                 let cwd = std::env::current_dir()?;
                 match crate::session::find(None, &cwd) {

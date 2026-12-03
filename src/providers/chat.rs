@@ -855,7 +855,9 @@ impl ChatProvider {
                     usage = Some(u);
                 }
             }
-            done.extend(active.into_values());
+            let mut remaining: Vec<(usize, PartialCall)> = active.into_iter().collect();
+            remaining.sort_by_key(|(index, _)| *index);
+            done.extend(remaining.into_iter().map(|(_, call)| call));
             if let Some((code, msg)) = Self::finish_error(finish.as_deref(), refusal) {
                 return Err(ProviderError::StreamFailure {
                     code,

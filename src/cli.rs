@@ -1008,12 +1008,11 @@ pub async fn run() -> Result<i32> {
                 days,
                 by_model,
             } => {
-                let _ = (days, by_model);
-                let r = crate::stats::report();
+                let r = crate::stats::filtered_report(days, by_model);
                 if json {
                     println!("{}", serde_json::to_string_pretty(&r)?)
                 } else {
-                    print!("{}", crate::stats::format_report(&r))
+                    print!("{}", crate::stats::format_filtered_report(&r))
                 }
                 Ok(0)
             }

@@ -274,3 +274,88 @@ async fn stream_options_fallback_accepts_generic_gateway_error_text() {
     assert!(bodies[0].get("stream_options").is_some());
     assert!(bodies[1].get("stream_options").is_none());
 }
+
+#[tokio::test]
+async fn websocket_steer_chain_accounts_intermediate_usage_once() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let Some(Ok(Message::Text(_))) = ws.next().await else {
+            panic!("no create")
+        };
+        ws.send(Message::Text(
+            json!({"type":"response.created","response":{"id":"resp_1"}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let Some(Ok(Message::Text(steer))) = ws.next().await else {
+            panic!("no steer")
+        };
+        let steer: Value = serde_json::from_str(&steer).unwrap();
+        assert_eq!(
+            steer.get("type").and_then(Value::as_str),
+            Some("response.steer")
+        );
+        ws.send(Message::Text(
+            json!({"type":"response.steer.accepted"}).to_string(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":1}}}).to_string())).await.unwrap();
+        ws.send(Message::Text(
+            json!({"type":"response.created","response":{"id":"resp_2"}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let item = json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"steered done"}]}});
+        ws.send(Message::Text(item.to_string())).await.unwrap();
+        ws.send(Message::Text(json!({"type":"response.completed","response":{"id":"resp_2","status":"completed","output":[],"usage":{"input_tokens":20,"output_tokens":2}}}).to_string())).await.unwrap();
+    });
+    let mut request = req(format!("http://127.0.0.1:{port}/v1"), "openai-responses");
+    request.cfg["mid_turn_steering"] = json!(true);
+    request.steerable_interface = true;
+    let inbox: providers::SteerInbox = Default::default();
+    inbox
+        .lock()
+        .unwrap()
+        .push_back(("please continue".to_string(), vec![]));
+    request.steer_inbox = Some(inbox);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    request.stream_tx = Some(tx);
+    let provider = providers::responses::ResponsesProvider;
+    let resp = provider.send(request).await.unwrap();
+    let mut early = Vec::new();
+    while let Ok((kind, data)) = rx.try_recv() {
+        if kind == "_usage" {
+            early.push(data);
+        }
+    }
+    assert_eq!(early.len(), 1);
+    assert_eq!(
+        early[0].get("input_tokens").and_then(Value::as_u64),
+        Some(10)
+    );
+    assert_eq!(
+        resp.get("usage")
+            .and_then(|u| u.get("input_tokens"))
+            .and_then(Value::as_u64),
+        Some(20)
+    );
+    assert_eq!(
+        resp.get("_chain_usage")
+            .and_then(Value::as_array)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        resp.get("_steered").and_then(Value::as_array).unwrap()[0].as_str(),
+        Some("please continue")
+    );
+    let (_, _, text) = provider.digest(&resp, true);
+    assert_eq!(text, "steered done");
+}

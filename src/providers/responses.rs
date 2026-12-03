@@ -347,7 +347,6 @@ impl ResponsesProvider {
             .await
             .map_err(|e| ProviderError::Network(e.to_string()))?;
         let mut output: Vec<Value> = Vec::new();
-        let mut chain_usage: Vec<Value> = Vec::new();
         let mut consumed: Vec<String> = Vec::new();
         let mut current_id: Option<String> = None;
         let mut pending: Vec<String> = Vec::new();
@@ -421,11 +420,18 @@ impl ResponsesProvider {
                                 finalr["output"] = json!(items.iter().map(|p| p.1.clone()).collect::<Vec<_>>());
                             }
                             if let Some(arr) = finalr.get("output").and_then(Value::as_array) { output.extend(arr.iter().cloned()); }
-                            if let Some(prev) = last.take() && let Some(u) = prev.get("usage").cloned() { chain_usage.push(u); }
                             streaming = false;
                             let calls = finalr.get("output").and_then(Value::as_array).is_some_and(|a| a.iter().any(|i| i.get("type").and_then(Value::as_str) == Some("function_call")));
+                            let chain_continues = !calls && !(pending.is_empty() && accepted.is_empty());
+                            if chain_continues && let Some(u) = finalr.get("usage").cloned() {
+                                // A completed response is billable even when a later steered response fails and the
+                                // remaining chain falls back to HTTPS. Account it immediately; the final response is
+                                // still accounted by the agent through result.usage exactly once.
+                                req.emit("_usage", u);
+                            }
+                            let _previous = last.take();
                             last = Some(finalr);
-                            if calls || (pending.is_empty() && accepted.is_empty()) { break; }
+                            if !chain_continues { break; }
                         }
                         "response.failed" => {
                             let err = d.get("response").and_then(|r| r.get("error")).cloned().unwrap_or_else(|| json!({}));
@@ -448,7 +454,7 @@ impl ResponsesProvider {
         let mut result = last.unwrap_or_else(|| json!({}));
         result["output"] = json!(output);
         result["_steered"] = json!(consumed);
-        result["_chain_usage"] = json!(chain_usage);
+        result["_chain_usage"] = json!([]);
         Ok(result)
     }
 }

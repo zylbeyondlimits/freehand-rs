@@ -513,11 +513,13 @@ impl Agent {
         Ok(())
     }
 
-    async fn send_once(&mut self) -> std::result::Result<Value, ProviderError> {
+    async fn send_once(
+        &mut self,
+    ) -> std::result::Result<(Value, Vec<Value>), (ProviderError, Vec<Value>)> {
         let (token, credential_kind) = self
             .credential()
             .await
-            .map_err(|e| ProviderError::Other(e.to_string()))?;
+            .map_err(|e| (ProviderError::Other(e.to_string()), Vec::new()))?;
         let (stream_tx, mut stream_rx) = unbounded_channel::<(String, Value)>();
         let (request_tx, mut request_rx) = unbounded_channel();
         let stream_flag = self
@@ -547,12 +549,14 @@ impl Agent {
         };
         let fut = self.provider.send(req);
         tokio::pin!(fut);
+        let mut early_usage = Vec::new();
         let result = loop {
             tokio::select! {
                 r=&mut fut=>break r,
                 Some((kind,data))=stream_rx.recv()=>{
                     if kind=="response.output_text.delta" { self.emit(json!({"type":"text","delta":data.get("delta").and_then(Value::as_str).unwrap_or("")})); }
                     else if kind=="response.reasoning.delta" || kind=="response.reasoning_summary_text.delta" { self.emit(json!({"type":"reasoning","delta":data.get("delta").and_then(Value::as_str).unwrap_or("")})); }
+                    else if kind=="_usage" { early_usage.push(data); }
                 },
                 _=self.cancel.cancelled()=>break Err(ProviderError::Cancelled),
             }
@@ -564,7 +568,10 @@ impl Agent {
                 let _ = t.record_request(&body, &key, self.turn, points);
             }
         }
-        result
+        match result {
+            Ok(response) => Ok((response, early_usage)),
+            Err(error) => Err((error, early_usage)),
+        }
     }
 
     fn rollback_after_reject(&mut self, status: u16, body: &str) -> bool {
@@ -602,8 +609,16 @@ impl Agent {
             self.model_calls += 1;
             self.emit(json!({"type":"model_call","turn":self.turn}));
             match self.send_once().await {
-                Ok(resp) => return Ok(resp),
-                Err(err) => {
+                Ok((resp, early_usage)) => {
+                    for usage in early_usage {
+                        self.account_usage(&usage);
+                    }
+                    return Ok(resp);
+                }
+                Err((err, early_usage)) => {
+                    for usage in early_usage {
+                        self.account_usage(&usage);
+                    }
                     if matches!(err, ProviderError::Cancelled) || self.cancel.is_cancelled() {
                         self.status = "cancelled".into();
                         anyhow::bail!("cancelled")
@@ -822,6 +837,9 @@ impl Agent {
             let result_item = self.finish_call(&p, outcome, hooks);
             self.transcript.items.push(result_item);
             if let Some(edit) = self.transcript.load_if_edited()? {
+                if let Some(error) = &edit.error {
+                    self.queue_note(format!("[harness] transcript.json was edited into invalid JSON and the last valid in-memory context was restored: {error}"));
+                }
                 self.emit(json!({"type":"context_edit","before":edit.before,"after":edit.after,"tail":edit.tail,"bytes_before":edit.bytes_before,"bytes_after":edit.bytes_after,"error":edit.error}));
             }
             // Checkpoint after each completed tool call, not only after the whole parallel batch.
@@ -862,6 +880,9 @@ impl Agent {
             while self.turn<limit {
                 if self.cancel.is_cancelled(){self.status="cancelled".into();anyhow::bail!("cancelled")}
                 if let Some(edit)=self.transcript.load_if_edited()? {
+                    if let Some(error)=&edit.error {
+                        self.queue_note(format!("[harness] transcript.json was edited into invalid JSON and the last valid in-memory context was restored: {error}"));
+                    }
                     self.emit(json!({"type":"context_edit","before":edit.before,"after":edit.after,"tail":edit.tail,"bytes_before":edit.bytes_before,"bytes_after":edit.bytes_after,"error":edit.error}));
                 }
                 self.flush_notes();

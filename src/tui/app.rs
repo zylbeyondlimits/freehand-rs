@@ -223,6 +223,18 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut guard = TerminalGuard::new(mouse)?;
     let theme = theme::detect_nonblocking();
     let mut events = EventStream::new();
+    let workdir = crate::session::load_config(root)
+        .ok()
+        .and_then(|c| c.get("workdir").and_then(Value::as_str).map(str::to_string))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let (file_tx, mut file_rx) = unbounded_channel::<Vec<PathBuf>>();
+    let index_root = workdir.clone();
+    tokio::spawn(async move {
+        let files = super::file_index::index_files(index_root, 5000).await;
+        let _ = file_tx.send(files);
+    });
+    let mut files = Vec::new();
     let mut input = Input::default();
     if crate::config::load_settings()
         .get("editor_mode")
@@ -360,6 +372,15 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                     Err(e) => status = format!("clipboard image failed: {e}"),
                                 }
                             }
+                            (KeyCode::Tab, _) => {
+                                let matches = super::file_index::complete_at(&input.text[..input.cursor], &files);
+                                if let Some(first) = matches.first()
+                                    && let Some(pos) = input.text[..input.cursor].rfind('@')
+                                {
+                                    input.text.replace_range(pos + 1..input.cursor, first);
+                                    input.cursor = pos + 1 + first.len();
+                                }
+                            }
                             (KeyCode::Char('/'), _) if input.text.is_empty() => { input.insert('/'); }
                             (KeyCode::Char('i'), _) if input.mode == super::input::InputMode::ViNormal => {
                                 input.mode = super::input::InputMode::ViInsert;
@@ -457,6 +478,9 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                     Event::Resize(_, _) => {}
                     _ => {}
                 }
+            }
+            Some(indexed) = file_rx.recv() => {
+                files = indexed;
             }
             Some(msg) = rx.recv() => {
                 match msg {

@@ -221,3 +221,17 @@ fn hooks_capture_large_output_without_deadlock_and_pre_bash_blocks() {
     assert!(!post.blocked);
     assert!(post.outputs.iter().any(|o| o.contains("ok")));
 }
+
+#[tokio::test]
+async fn at_file_index_is_bounded_and_completes_paths() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("src")).unwrap();
+    std::fs::write(root.path().join("src/main.rs"), "fn main() {}").unwrap();
+    std::fs::create_dir_all(root.path().join("node_modules")).unwrap();
+    std::fs::write(root.path().join("node_modules/x.js"), "x").unwrap();
+    let files = freehand::tui::file_index::index_files(root.path().to_path_buf(), 100).await;
+    assert!(files.iter().any(|p| p.ends_with("src/main.rs")));
+    assert!(!files.iter().any(|p| p.ends_with("node_modules/x.js")));
+    let matches = freehand::tui::file_index::complete_at("look at @main", &files);
+    assert!(!matches.is_empty());
+}

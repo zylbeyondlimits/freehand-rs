@@ -76,6 +76,19 @@ fn install_panic_hook() {
     }));
 }
 
+fn run_editor_suspended(guard: &mut TerminalGuard, path: &Path) -> Result<()> {
+    guard.restore();
+    let result = open_editor(path);
+    enable_raw_mode()?;
+    let mut out = io::stdout();
+    execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
+    if guard.mouse {
+        execute!(out, EnableMouseCapture)?;
+    }
+    guard.terminal.clear()?;
+    result
+}
+
 enum AgentMsg {
     Line(String),
     Done(Result<String, String>),
@@ -267,7 +280,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                     }
                                     text = text.trim().to_string();
                                     if text.starts_with('/') {
-                                        let handled = handle_command(&text, &mut current_root, &mut scroll, &mut status, &mut input, &mut mouse_enabled).await;
+                                        let handled = handle_command(&text, &mut current_root, &mut scroll, &mut status, &mut input, &mut mouse_enabled, &mut guard).await;
                                         if handled == "quit" { break; }
                                     } else if let Some(cmd) = text.strip_prefix('!') {
                                         let out = run_bang(cmd, root).await;
@@ -285,11 +298,10 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 }
                             }
                             (KeyCode::Char('g'), m) if m.contains(KeyModifiers::CONTROL) => {
-                                guard.restore();
                                 let path = current_root.join("transcript.json");
-                                let _ = open_editor(&path);
-                                enable_raw_mode()?;
-                                execute!(io::stdout(), EnterAlternateScreen)?;
+                                if let Err(e) = run_editor_suspended(&mut guard, &path) {
+                                    status = format!("editor failed: {e}");
+                                }
                             }
                             (KeyCode::Char('v'), m) if m.contains(KeyModifiers::CONTROL) => {
                                 match crate::clipboard::paste_image(4_000_000) {
@@ -435,6 +447,7 @@ async fn handle_command(
     status: &mut String,
     input: &mut Input,
     mouse_enabled: &mut bool,
+    guard: &mut TerminalGuard,
 ) -> &'static str {
     let aliased;
     let text = if text.starts_with("/clear") {
@@ -514,7 +527,11 @@ async fn handle_command(
             }
         }
         "/context" => {
-            *status = "press Ctrl-G to edit context in $EDITOR".into();
+            let path = root.join("transcript.json");
+            match run_editor_suspended(guard, &path) {
+                Ok(()) => *status = "context edited; the next turn adopts transcript.json".into(),
+                Err(e) => *status = format!("editor failed: {e}"),
+            }
         }
         "/model" => {
             let mut raw = crate::fs_util::read_json(&root.join("config.json"))

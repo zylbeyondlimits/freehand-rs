@@ -171,3 +171,21 @@ fn anthropic_wire_body_matches_native_messages_contract() {
     assert!(old.get("thinking").is_none());
     assert_eq!(old.get("max_tokens").and_then(Value::as_u64), Some(64000));
 }
+
+#[test]
+fn compaction_is_strictly_opt_in_and_rejects_boolean_budgets() {
+    assert_eq!(
+        freehand::compaction::defaults()
+            .get("enabled")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert!(
+        freehand::compaction::validate(Some(&json!({"enabled":true,"threshold_tokens":true})))
+            .is_err()
+    );
+    assert!(
+        freehand::compaction::validate(Some(&json!({"enabled":true,"threshold_tokens":1000})))
+            .is_ok()
+    );
+}

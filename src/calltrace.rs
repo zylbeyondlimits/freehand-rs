@@ -179,6 +179,125 @@ impl CallTrace {
     }
 }
 
+/// Serialize exactly like Python's `json.dumps` defaults (`, ` / `: ` separators, ASCII escaping
+/// with lowercase `\uXXXX` and surrogate pairs), so traces written by Python 0.1.0 verify exactly.
+pub fn python_json_dumps(v: &Value) -> String {
+    let mut out = String::new();
+    write_python_json(v, &mut out);
+    out
+}
+
+fn write_python_json(v: &Value, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(_) => out.push_str(&serde_json::to_string(v).unwrap_or_else(|_| "0".into())),
+        Value::String(s) => write_python_string(s, out),
+        Value::Array(arr) => {
+            out.push('[');
+            for (i, x) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_python_json(x, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (i, (k, x)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_python_string(k, out);
+                out.push_str(": ");
+                write_python_json(x, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_python_string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x7f => out.push(c),
+            c => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{:04x}", unit));
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+/// Rebuild request `n` exactly as it was sent, or None when its blobs are missing.
+pub fn rebuild_request(dir: &Path, n: usize) -> Option<Value> {
+    let mut blob_values = HashMap::new();
+    if let Ok(file) = fs::File::open(dir.join("blobs.jsonl")) {
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && let (Some(h), Some(value)) = (v.get("h").and_then(Value::as_str), v.get("v"))
+            {
+                blob_values.insert(h.to_string(), value.clone());
+            }
+        }
+    }
+    let file = fs::File::open(dir.join("requests.jsonl")).ok()?;
+    let mut last: Vec<String> = Vec::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(rec) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if rec.get("kind").and_then(Value::as_str) != Some("request") {
+            continue;
+        }
+        let keep = rec.get("keep").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let mut hs = last[..keep.min(last.len())].to_vec();
+        if let Some(add) = rec.get("add").and_then(Value::as_array) {
+            hs.extend(add.iter().filter_map(Value::as_str).map(str::to_string));
+        }
+        if rec.get("n").and_then(Value::as_u64) == Some(n as u64) {
+            return rebuild_from(&rec, &hs, &blob_values);
+        }
+        last = hs;
+    }
+    None
+}
+
+fn rebuild_from(rec: &Value, hs: &[String], blob_values: &HashMap<String, Value>) -> Option<Value> {
+    let frame_h = rec.get("frame").and_then(Value::as_str)?;
+    let mut body = blob_values.get(frame_h)?.clone();
+    let key = rec.get("key").and_then(Value::as_str).unwrap_or("input");
+    let mut items = Vec::new();
+    for h in hs {
+        items.push(blob_values.get(h)?.clone());
+    }
+    if let Some(points) = rec.get("cache_points").and_then(Value::as_array) {
+        for p in points.iter().filter_map(Value::as_u64) {
+            if let Some(item) = items.get_mut(p as usize)
+                && let Some(content) = item.get_mut("content").and_then(Value::as_array_mut)
+                && let Some(last_part) = content.last_mut()
+            {
+                last_part["cache_control"] = json!({"type":"ephemeral"});
+            }
+        }
+    }
+    body[key] = json!(items);
+    Some(body)
+}
+
 #[derive(Debug)]
 pub struct VerifyResult {
     pub total: usize,
@@ -221,27 +340,16 @@ pub fn verify(dir: &Path) -> Result<VerifyResult> {
         if let Some(add) = rec.get("add").and_then(Value::as_array) {
             hs.extend(add.iter().filter_map(Value::as_str).map(str::to_string));
         }
-        let key = rec.get("key").and_then(Value::as_str).unwrap_or("input");
         let ok = (|| {
-            let frame_h = rec.get("frame").and_then(Value::as_str)?;
-            let mut body = blob_values.get(frame_h)?.clone();
-            let mut items = Vec::new();
-            for h in &hs {
-                items.push(blob_values.get(h)?.clone());
-            }
-            if let Some(points) = rec.get("cache_points").and_then(Value::as_array) {
-                for p in points.iter().filter_map(Value::as_u64) {
-                    if let Some(item) = items.get_mut(p as usize)
-                        && let Some(content) = item.get_mut("content").and_then(Value::as_array_mut)
-                        && let Some(last_part) = content.last_mut()
-                    {
-                        last_part["cache_control"] = json!({"type":"ephemeral"});
-                    }
-                }
-            }
-            body[key] = json!(items);
-            let raw = serde_json::to_vec(&body).ok()?;
-            Some(fs_util::sha256_hex(&raw) == rec.get("sha").and_then(Value::as_str)?)
+            let body = rebuild_from(&rec, &hs, &blob_values)?;
+            let expect = rec.get("sha").and_then(Value::as_str)?;
+            // Rust writes compact UTF-8 JSON; Python 0.1.0 hashed json.dumps with its default
+            // separators and ASCII escaping. A trace is exact when either encoding matches.
+            let compact = serde_json::to_vec(&body).ok()?;
+            Some(
+                fs_util::sha256_hex(&compact) == expect
+                    || fs_util::sha256_hex(python_json_dumps(&body).as_bytes()) == expect,
+            )
         })()
         .unwrap_or(false);
         if ok {

@@ -132,6 +132,7 @@ fn missing_workdir_is_an_error() {
 
 #[serial_test::serial]
 #[test]
+#[serial_test::serial]
 fn snapshots_exclude_build_directories_and_reuse_unchanged_commit() {
     let home = tempfile::tempdir().unwrap();
     unsafe {
@@ -276,6 +277,7 @@ fn export_preserves_provider_native_images_and_stores_capped_files() {
 
 #[serial_test::serial]
 #[test]
+#[serial_test::serial]
 fn undo_restores_modified_and_added_files_and_drops_checkpoint() {
     let home = tempfile::tempdir().unwrap();
     unsafe {
@@ -596,6 +598,7 @@ fn snapshot_rewind_restores_owned_turn_files_and_refuses_conflicts() {
 
 #[serial_test::serial]
 #[test]
+#[serial_test::serial]
 fn snapshot_rewind_refuses_external_conflicts_without_restoring() {
     let home = tempfile::tempdir().unwrap();
     unsafe {
@@ -628,4 +631,129 @@ fn export_assigns_stable_incrementing_image_numbers_across_messages() {
     let md = freehand::export::markdown(&items, "images");
     assert!(md.contains("[Image #1]"), "{md}");
     assert!(md.contains("[Image #2]"), "{md}");
+}
+
+#[test]
+fn python_json_dumps_matches_cpython_byte_for_byte() {
+    let v = json!({"model":"claude-opus-5-5","input":[{"role":"user","content":"héllo ☃ \"x\"\nemoji"}],"stream":true,"max_tokens":1024,"temperature":0.7});
+    let ours = freehand::calltrace::python_json_dumps(&v);
+    let py = String::from_utf8(
+        std::process::Command::new("python3")
+            .arg("-c")
+            .arg("import json,sys; sys.stdout.write(json.dumps(json.loads(sys.stdin.read())))")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                use std::io::Write;
+                c.stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(serde_json::to_string(&v).unwrap().as_bytes())
+                    .unwrap();
+                c.wait_with_output()
+            })
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(ours, py);
+}
+
+#[test]
+fn verify_accepts_python_format_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    // Build a Python 0.1.0-format trace with json.dumps-default hashing via python3 itself.
+    let script = r#"
+import json, hashlib, sys, os
+d = sys.argv[1]
+def sha(t): return hashlib.sha256(t.encode()).hexdigest()
+def cj(v): return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+items = [{"role":"user","content":"héllo ☃"}]
+body = {"model":"gpt","input":items,"stream":True}
+blobs = {}
+def put(v):
+    h = sha(cj(v))
+    blobs[h] = v
+    return h
+hs = [put(i) for i in items]
+frame = put({k: ("<items>" if k == "input" else v) for k, v in body.items()})
+raw = json.dumps(body)
+rec = {"n":1,"kind":"request","ts":1.0,"turn":1,"frame":frame,"key":"input","keep":0,"add":hs,"items":1,"sha":sha(raw),"bytes":len(raw.encode())}
+with open(os.path.join(d,"blobs.jsonl"),"w") as f:
+    for h,v in blobs.items():
+        f.write(json.dumps({"h":h,"v":v}, ensure_ascii=False, separators=(",",":"))+"\n")
+with open(os.path.join(d,"requests.jsonl"),"w") as f:
+    f.write(json.dumps(rec, ensure_ascii=False, separators=(",",":"))+"\n")
+"#;
+    let status = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let result = freehand::calltrace::verify(dir.path()).unwrap();
+    assert_eq!((result.total, result.exact), (1, 1), "bad={:?}", result.bad);
+    let body = freehand::calltrace::rebuild_request(dir.path(), 1).unwrap();
+    assert_eq!(
+        body.pointer("/input/0/content").and_then(Value::as_str),
+        Some("héllo ☃")
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn stats_reads_python_journal_model_calls() {
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join(".freehand/sessions");
+    let sdir = sessions.join("s1");
+    std::fs::create_dir_all(sdir.join("log")).unwrap();
+    std::fs::write(sdir.join("config.json"), r#"{"model":"gpt-5"}"#).unwrap();
+    std::fs::write(
+        sdir.join("session.json"),
+        r#"{"id":"s1","created":"2020-01-01T00:00:00Z","updated":"2999-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let journal = format!(
+        "{}\n{}\n",
+        serde_json::json!({"ts":now,"turn":1,"kind":"model_call","model":"gpt-5","input_tokens":1000,"cached_tokens":400,"cache_write_tokens":0,"output_tokens":50,"cost_usd":0.001}),
+        serde_json::json!({"ts":now,"turn":2,"kind":"model_call","model":"gpt-5","input_tokens":2000,"cached_tokens":800,"cache_write_tokens":100,"output_tokens":80,"cost_usd":null}),
+    );
+    std::fs::write(sdir.join("log/journal.jsonl"), journal).unwrap();
+    unsafe {
+        std::env::set_var("FREEHAND_HOME", home.path().join(".freehand"));
+    }
+    let report = freehand::stats::filtered_report(30.0, false);
+    unsafe {
+        std::env::remove_var("FREEHAND_HOME");
+    }
+    let group = report
+        .get("groups")
+        .and_then(|g| g.get("Freehand"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    assert_eq!(group.get("calls").and_then(Value::as_u64), Some(2));
+    assert_eq!(
+        group.get("input_tokens").and_then(Value::as_u64),
+        Some(3000)
+    );
+    assert_eq!(
+        group.get("output_tokens").and_then(Value::as_u64),
+        Some(130)
+    );
+    // The null-cost entry is recomputed from the price table or counted unpriced, never silently zero.
+    let cost = group.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
+    let unpriced = group
+        .get("unpriced_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    assert!(
+        cost > 0.0 || unpriced == 2000,
+        "cost={cost} unpriced={unpriced}"
+    );
 }

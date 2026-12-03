@@ -843,10 +843,14 @@ async fn cmd_trace(request: Option<usize>, verify: bool, session: Option<String>
             );
             return Ok(1);
         };
-        println!(
-            "{}",
-            serde_json::to_string_pretty(rec.get("raw").unwrap_or(&Value::Null))?
-        );
+        let n = rec.get("n").and_then(Value::as_u64).unwrap_or(0) as usize;
+        match crate::calltrace::rebuild_request(&dir, n) {
+            Some(body) => println!("{}", serde_json::to_string_pretty(&body)?),
+            None => {
+                eprintln!("request {n} cannot be rebuilt; its blobs are missing");
+                return Ok(1);
+            }
+        }
         return Ok(0);
     }
     if verify {
@@ -882,10 +886,7 @@ async fn cmd_trace(request: Option<usize>, verify: bool, session: Option<String>
             "{:>4}  {:>4}  {:>5}  {}",
             rec.get("n").and_then(Value::as_u64).unwrap_or(0),
             rec.get("turn").and_then(Value::as_u64).unwrap_or(0),
-            rec.get("items")
-                .and_then(Value::as_array)
-                .map(|a| a.len())
-                .unwrap_or(0),
+            rec.get("items").and_then(Value::as_u64).unwrap_or(0),
             rec.get("bytes").and_then(Value::as_u64).unwrap_or(0)
         );
     }

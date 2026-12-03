@@ -34,6 +34,7 @@ fn read_request(stream: &mut std::net::TcpStream) -> Value {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn opt_in_compaction_replaces_prefix_before_main_call() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

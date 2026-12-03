@@ -118,12 +118,18 @@ pub fn claude_stats() -> Value {
                 continue;
             }
             if let Some(u) = msg.get("usage") {
+                let read = u
+                    .get("cache_read_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let created = u
+                    .get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 add_file_tokens(
                     &mut total,
-                    u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
-                    u.get("cache_read_input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
+                    u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0) + read + created,
+                    read,
                     u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
                 );
             }
@@ -194,17 +200,11 @@ fn within_days_rfc3339(s: Option<&str>, days: f64) -> bool {
 
 fn collect_grouped(days: f64) -> std::collections::BTreeMap<String, Totals> {
     let mut by: std::collections::BTreeMap<String, Totals> = std::collections::BTreeMap::new();
+    let now = chrono::Utc::now().timestamp() as f64;
     for info in crate::session::list_fast() {
-        if !within_days_rfc3339(
-            info.get("updated")
-                .and_then(Value::as_str)
-                .or_else(|| info.get("created").and_then(Value::as_str)),
-            days,
-        ) {
-            continue;
-        }
         let path = info.get("path").and_then(Value::as_str).unwrap_or("");
-        let cfg = crate::fs_util::read_json(&std::path::PathBuf::from(path).join("config.json"))
+        let root = std::path::PathBuf::from(path);
+        let cfg = crate::fs_util::read_json(&root.join("config.json"))
             .ok()
             .flatten()
             .unwrap_or_else(|| json!({}));
@@ -213,16 +213,82 @@ fn collect_grouped(days: f64) -> std::collections::BTreeMap<String, Totals> {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_string();
-        let u = info.get("usage").cloned().unwrap_or_else(|| json!({}));
+        let sid = info
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or(path)
+            .to_string();
         let key = format!("Freehand|{model}");
+        // Python 0.1.0 sessions record every model call in log/journal.jsonl; those
+        // per-call entries are the authoritative source and carry their own timestamps.
+        let mut journaled = false;
+        if let Ok(text) = fs::read_to_string(root.join("log/journal.jsonl")) {
+            for line in text.lines() {
+                let Ok(ev) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if ev.get("kind").and_then(Value::as_str) != Some("model_call") {
+                    continue;
+                }
+                let ts = ev.get("ts").and_then(Value::as_f64).unwrap_or(now);
+                if ts < now - days * 86400.0 {
+                    continue;
+                }
+                journaled = true;
+                let emodel = ev
+                    .get("request_model")
+                    .or_else(|| ev.get("model"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&model)
+                    .to_string();
+                let input = ev.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cached = ev.get("cached_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let written = ev
+                    .get("cache_write_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let output = ev.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                // cost_usd is null for unpriced models; recompute from the price table when possible.
+                let cost = match ev.get("cost_usd") {
+                    Some(Value::Null) | None => crate::meter::pricing_for(&emodel, None)
+                        .map(|p| crate::meter::cost_for(&p, input, cached, written, output)),
+                    Some(v) => v.as_f64(),
+                };
+                add_total(
+                    by.entry(format!("Freehand|{emodel}")).or_default(),
+                    sid.clone(),
+                    Some(&emodel),
+                    1,
+                    input,
+                    cached,
+                    written,
+                    output,
+                    cost,
+                );
+            }
+        }
+        if journaled {
+            continue;
+        }
+        // Rust sessions (and 0.1.0 sessions without a journal) fall back to aggregate usage.
+        if !within_days_rfc3339(
+            info.get("updated")
+                .and_then(Value::as_str)
+                .or_else(|| info.get("created").and_then(Value::as_str)),
+            days,
+        ) {
+            continue;
+        }
+        let u = info.get("usage").cloned().unwrap_or_else(|| json!({}));
+        let calls = u.get("model_calls").and_then(Value::as_u64).unwrap_or(0);
+        if calls == 0 {
+            continue;
+        }
         add_total(
             by.entry(key).or_default(),
-            info.get("id")
-                .and_then(Value::as_str)
-                .unwrap_or(path)
-                .to_string(),
+            sid,
             Some(&model),
-            u.get("model_calls").and_then(Value::as_u64).unwrap_or(0),
+            calls,
             u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
             u.get("cached_tokens").and_then(Value::as_u64).unwrap_or(0),
             u.get("cache_write_tokens")

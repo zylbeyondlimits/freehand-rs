@@ -188,6 +188,7 @@ fn sse_response_items(items: &[Value]) -> String {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn parallel_bash_calls_complete_together_and_checkpoint_each_result() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

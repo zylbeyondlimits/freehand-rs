@@ -52,6 +52,7 @@ fn clean_title_removes_markup_and_bounds_length() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn auto_title_uses_one_toolless_bounded_call_and_preserves_manual_title() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -102,6 +103,7 @@ async fn auto_title_uses_one_toolless_bounded_call_and_preserves_manual_title() 
 }
 
 #[test]
+#[serial_test::serial]
 fn fork_preserves_recovery_state_without_copying_the_live_lock() {
     let home = tempfile::tempdir().unwrap();
     unsafe {

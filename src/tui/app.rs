@@ -113,6 +113,7 @@ fn run_editor_suspended(guard: &mut TerminalGuard, path: &Path, initial: &str) -
 
 enum AgentMsg {
     Line(String),
+    Tool(String),
     Done(Result<String, String>),
     Notice(String),
 }
@@ -184,7 +185,12 @@ async fn run_turn(
                     _ => String::new(),
                 };
                 if !line.is_empty() {
-                    let _ = tx_events.send(AgentMsg::Line(line));
+                    let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+                    if matches!(kind, "tool_start" | "tool_end") {
+                        let _ = tx_events.send(AgentMsg::Tool(line));
+                    } else {
+                        let _ = tx_events.send(AgentMsg::Line(line));
+                    }
                 }
             }
         });
@@ -346,6 +352,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut history_query: Option<String> = None;
     let mut scroll_query: Option<(String, usize)> = None;
     let mut title_spawned = false;
+    let mut show_tools = true;
     if let Ok(mut agent_probe) = crate::transcript::Transcript::new(&current_root)
         .load_initial()
         .map(|_| ())
@@ -533,6 +540,10 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                     }
                                 }
                             }
+                            (KeyCode::Char('o'), m) if m.contains(KeyModifiers::CONTROL) => {
+                                show_tools = !show_tools;
+                                status = if show_tools { "tool output expanded".into() } else { "tool output collapsed".into() };
+                            }
                             (KeyCode::Char('g'), m) if m.contains(KeyModifiers::CONTROL) => {
                                 let path = std::env::temp_dir().join(format!("freehand-input-{}.txt", std::process::id()));
                                 match run_editor_suspended(&mut guard, &path, &input.text) {
@@ -603,6 +614,11 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             }
                             (KeyCode::Home, _) => input.cursor = 0,
                             (KeyCode::End, _) => input.cursor = input.text.len(),
+                            (KeyCode::Char('p'), m) if m.contains(KeyModifiers::ALT) => {
+                                input.text = "/model ".into();
+                                input.cursor = input.text.len();
+                                status = "type a model name, or use /model to inspect the current one".into();
+                            }
                             (KeyCode::Up, m) if m.contains(KeyModifiers::ALT) => scroll.scroll = scroll.scroll.saturating_add(10),
                             (KeyCode::Down, m) if m.contains(KeyModifiers::ALT) => scroll.scroll = scroll.scroll.saturating_sub(10),
                             (KeyCode::Up, _) => {
@@ -670,6 +686,13 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                 match msg {
                     AgentMsg::Line(line) => {
                         for l in super::markdown::render_markdown(&line, guard.terminal.size()?.width.saturating_sub(2) as usize) { scroll.push(l); }
+                    }
+                    AgentMsg::Tool(line) => {
+                        if show_tools {
+                            for l in super::markdown::render_markdown(&line, guard.terminal.size()?.width.saturating_sub(2) as usize) { scroll.push(l); }
+                        } else if line.starts_with("\n$ ") {
+                            scroll.push(Line::from(format!("$ {} …", line.trim_start_matches("\n$ "))));
+                        }
                     }
                     AgentMsg::Notice(msg) => {
                         status = msg.clone();
@@ -755,6 +778,12 @@ async fn handle_command(
         text
     };
     let (name, args) = crate::commands::split_unicode(text);
+    if name == "/" {
+        for (n, d) in crate::commands::MENU {
+            scroll.push(Line::from(format!("{n:<12} {d}")));
+        }
+        return String::new();
+    }
     match name.as_str() {
         "/quit" | "/exit" => return "quit".into(),
         "/help" => {

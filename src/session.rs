@@ -116,6 +116,17 @@ pub fn append_message(root: &Path, mut entry: Value) -> Result<String> {
         .to_string())
 }
 
+pub fn update_last_message(root: &Path, key: &str, value: Value) -> Result<()> {
+    let path = root.join("messages.json");
+    if let Some(mut messages) = fs_util::read_json(&path)?
+        && let Some(last) = messages.as_array_mut().and_then(|a| a.last_mut())
+    {
+        last[key] = value;
+        fs_util::atomic_write_json(&path, &messages)?;
+    }
+    Ok(())
+}
+
 pub fn create(cwd: &Path, task: &str, interactive: bool, overrides: &Value) -> Result<PathBuf> {
     fs_util::ensure_private_dir(&fs_util::freehand_home())?;
     fs::create_dir_all(sessions_root())?;

@@ -268,3 +268,30 @@ fn export_preserves_provider_native_images_and_stores_capped_files() {
     let stored = freehand::export::store_image(root.path(), "image/png", b"abc").unwrap();
     assert_eq!(std::fs::read(stored).unwrap(), b"abc");
 }
+
+#[serial_test::serial]
+#[test]
+fn undo_restores_modified_and_added_files_and_drops_checkpoint() {
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("FREEHAND_HOME", home.path().join(".freehand"));
+    }
+    let session = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("file.txt"), "before").unwrap();
+    let snap = freehand::snapshots::Snapshots::new(session.path(), work.path()).unwrap();
+    snap.snapshot("before turn").unwrap();
+    std::fs::write(work.path().join("file.txt"), "after").unwrap();
+    std::fs::write(work.path().join("added.txt"), "new").unwrap();
+    snap.finish(None).unwrap();
+    assert!(snap.undo().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("file.txt")).unwrap(),
+        "before"
+    );
+    assert!(!work.path().join("added.txt").exists());
+    let entries = freehand::fs_util::read_json(&session.path().join("snapshots.json"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(entries.as_array().unwrap().len(), 0);
+}

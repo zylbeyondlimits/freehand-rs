@@ -706,6 +706,17 @@ impl Agent {
     }
 
     pub async fn run(&mut self, max_turns: Option<usize>) -> Result<String> {
+        let start_commit = (|| {
+            let workdir = self.workdir();
+            let snaps = crate::snapshots::Snapshots::new(&self.root, &workdir).ok()?;
+            snaps
+                .snapshot(&format!("before turn {}", self.turn + 1))
+                .ok()
+                .flatten()
+        })();
+        if let Some(commit) = start_commit {
+            let _ = crate::session::update_last_message(&self.root, "commit", json!(commit));
+        }
         let hooks = HookRunner::from_config(&self.config, self.workdir());
         hooks.run(
             "on_session_start",

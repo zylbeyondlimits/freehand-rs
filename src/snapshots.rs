@@ -149,7 +149,7 @@ impl Snapshots {
         }
         Ok(())
     }
-    pub fn snapshot(&self, label: &str) -> Result<Option<String>> {
+    fn commit_current(&self, label: &str) -> Result<Option<String>> {
         self.write_index()?;
         let tree = Command::new("git")
             .args(["--git-dir", &self.repo.to_string_lossy(), "write-tree"])
@@ -231,18 +231,34 @@ impl Snapshots {
                 &commit,
             ])
             .output();
+        Ok(Some(commit))
+    }
+
+    pub fn snapshot(&self, label: &str) -> Result<Option<String>> {
+        let Some(commit) = self.commit_current(label)? else {
+            return Ok(None);
+        };
         let mut entries = fs_util::read_json(&self.file)?.unwrap_or_else(|| json!([]));
         if !entries.is_array() {
             entries = json!([])
         }
-        entries.as_array_mut().unwrap().push(json!({"commit":commit,"label":label,"time":chrono::Utc::now().to_rfc3339(),"owner":self.root.file_name().and_then(|n|n.to_str()).unwrap_or("")}));
-        fs_util::atomic_write_json(&self.file, &entries)?;
+        let duplicate = entries
+            .as_array()
+            .and_then(|a| a.last())
+            .and_then(|e| e.get("commit"))
+            .and_then(Value::as_str)
+            == Some(commit.as_str());
+        if !duplicate {
+            entries.as_array_mut().unwrap().push(json!({"commit":commit,"label":label,"time":chrono::Utc::now().to_rfc3339(),"owner":self.root.file_name().and_then(|n|n.to_str()).unwrap_or("")}));
+            fs_util::atomic_write_json(&self.file, &entries)?;
+        }
         Ok(Some(commit))
     }
+
     pub fn finish(&self, end: Option<String>) -> Result<()> {
         let end = match end {
             Some(e) => e,
-            None => match self.snapshot("finish")? {
+            None => match self.commit_current("finish")? {
                 Some(c) => c,
                 None => return Ok(()),
             },
@@ -280,6 +296,79 @@ impl Snapshots {
             .output()?;
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
+    fn name_status(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
+        let out = Command::new("git")
+            .args([
+                "--git-dir",
+                &self.repo.to_string_lossy(),
+                "diff",
+                "--name-status",
+                "--no-renames",
+                "-z",
+                from,
+                to,
+            ])
+            .output()?;
+        if !out.status.success() {
+            anyhow::bail!(String::from_utf8_lossy(&out.stderr).to_string());
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let parts: Vec<&str> = text.split(' ').filter(|p| !p.is_empty()).collect();
+        Ok(parts
+            .chunks(2)
+            .filter(|c| c.len() == 2)
+            .map(|c| (c[0].to_string(), c[1].to_string()))
+            .collect())
+    }
+
+    pub fn changes_since(&self, commit: &str) -> Result<Vec<(String, String)>> {
+        let Some(now) = self.commit_current("now")? else {
+            return Ok(Vec::new());
+        };
+        self.name_status(commit, &now)
+    }
+
+    fn restore_changes(&self, commit: &str, changes: &[(String, String)]) -> Result<()> {
+        for (status, path) in changes {
+            let target = self.workdir.join(path);
+            if status == "A" {
+                if target.is_dir() && !target.is_symlink() {
+                    let _ = fs::remove_dir_all(&target);
+                } else {
+                    let _ = fs::remove_file(&target);
+                }
+                let mut parent = target.parent().map(Path::to_path_buf);
+                while let Some(p) = parent {
+                    if p == self.workdir
+                        || !p.is_dir()
+                        || fs::read_dir(&p).is_ok_and(|mut r| r.next().is_some())
+                    {
+                        break;
+                    }
+                    let _ = fs::remove_dir(&p);
+                    parent = p.parent().map(Path::to_path_buf);
+                }
+            } else {
+                let out = Command::new("git")
+                    .args([
+                        "--git-dir",
+                        &self.repo.to_string_lossy(),
+                        "--work-tree",
+                        &self.workdir.to_string_lossy(),
+                        "checkout",
+                        commit,
+                        "--",
+                        path,
+                    ])
+                    .output()?;
+                if !out.status.success() {
+                    anyhow::bail!(String::from_utf8_lossy(&out.stderr).to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn undo(&self) -> Result<bool> {
         let entries = fs_util::read_json(&self.file)?.unwrap_or_else(|| json!([]));
         let Some(arr) = entries.as_array() else {
@@ -288,22 +377,44 @@ impl Snapshots {
         let Some(last) = arr.last() else {
             return Ok(false);
         };
-        let Some(commit) = last.get("commit").and_then(Value::as_str) else {
+        let Some(commit) = last
+            .get("commit")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
             return Ok(false);
         };
-        let out = Command::new("git")
-            .args([
-                "--git-dir",
-                &self.repo.to_string_lossy(),
-                "--work-tree",
-                &self.workdir.to_string_lossy(),
-                "checkout",
-                commit,
-                "--",
-                ".",
-            ])
-            .output()?;
-        Ok(out.status.success())
+        let Some(now) = self.commit_current("before undo")? else {
+            return Ok(false);
+        };
+        let mut changes = self.name_status(&commit, &now)?;
+        if let Some(end_commit) = last.get("end").and_then(Value::as_str) {
+            let owned: std::collections::HashSet<String> = self
+                .name_status(&commit, end_commit)?
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect();
+            let after: std::collections::HashSet<String> = self
+                .name_status(end_commit, &now)?
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect();
+            let conflict: Vec<String> = owned.intersection(&after).cloned().collect();
+            if !conflict.is_empty() {
+                anyhow::bail!(
+                    "these files changed after the turn ended; nothing was restored: {}",
+                    conflict.join(", ")
+                );
+            }
+            changes.retain(|(_, p)| owned.contains(p));
+        }
+        self.restore_changes(&commit, &changes)?;
+        let mut entries = entries;
+        if let Some(a) = entries.as_array_mut() {
+            a.pop();
+        }
+        fs_util::atomic_write_json(&self.file, &entries)?;
+        Ok(true)
     }
 }
 

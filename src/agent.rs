@@ -118,6 +118,7 @@ pub struct Agent {
     pub started: Instant,
     pub last_reply: String,
     pub status: String,
+    pub request_ends: Vec<usize>,
 }
 
 struct PreparedCall {
@@ -231,6 +232,7 @@ impl Agent {
             started: Instant::now(),
             last_reply: String::new(),
             status: "running".into(),
+            request_ends: Vec::new(),
         })
     }
 
@@ -539,7 +541,7 @@ impl Agent {
             cancel: self.cancel.clone(),
             stream_tx: if stream_flag { Some(stream_tx) } else { None },
             request_tx: Some(request_tx),
-            request_ends: Vec::new(),
+            request_ends: self.request_ends.clone(),
             steer_inbox: Some(self.steer_inbox.clone()),
             steerable_interface: self.interactive,
         };
@@ -868,6 +870,8 @@ impl Agent {
                 self.maybe_compact().await?;
                 let tail_start=self.transcript.items.len();
                 let resp=self.send_with_recovery().await?;
+                self.request_ends.push(tail_start);
+                if self.request_ends.len()>3 { self.request_ends.remove(0); }
                 if let Some(chain)=resp.get("_chain_usage").and_then(Value::as_array){for u in chain {self.account_usage(u);}}
                 let usage=resp.get("usage").cloned().unwrap_or_else(||json!({}));
                 self.account_usage(&usage);

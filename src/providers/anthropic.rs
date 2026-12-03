@@ -12,6 +12,8 @@ fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| reqwest::Client::builder().build().expect("reqwest client"))
 }
 
+const CACHE_BREAKPOINTS: usize = 4;
+
 const NO_ADAPTIVE_THINKING: &[&str] = &[
     "claude-haiku-4-5",
     "claude-sonnet-4-5",
@@ -73,7 +75,82 @@ impl AnthropicProvider {
         out
     }
 
+    fn cacheable(message: &Value) -> bool {
+        let role = message.get("role").and_then(Value::as_str);
+        if !matches!(role, Some("user" | "assistant")) {
+            return false;
+        }
+        let Some(content) = message.get("content").and_then(Value::as_array) else {
+            return false;
+        };
+        let Some(last) = content.last() else {
+            return false;
+        };
+        let kind = last.get("type").and_then(Value::as_str);
+        !matches!(kind, Some("thinking" | "redacted_thinking"))
+            && !(kind == Some("text")
+                && last
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty))
+            && last.get("cache_control").is_none()
+    }
+
+    pub fn cache_points(ends: &[usize], messages: &[Value]) -> Vec<usize> {
+        let used = messages
+            .iter()
+            .map(|m| {
+                m.get("content")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter(|b| b.get("cache_control").is_some())
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+            .sum::<usize>();
+        let mut points = Vec::new();
+        let mut unique: Vec<usize> = ends.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        for end in unique.into_iter().rev() {
+            if points.len() >= CACHE_BREAKPOINTS.saturating_sub(1 + used) {
+                break;
+            }
+            if messages.len() < 2 {
+                break;
+            }
+            let mut i = end.saturating_sub(1).min(messages.len() - 2) as isize;
+            while i >= 0 && !Self::cacheable(&messages[i as usize]) {
+                i -= 1;
+            }
+            if i >= 0 && !points.contains(&(i as usize)) {
+                points.push(i as usize);
+            }
+        }
+        points.sort_unstable();
+        points
+    }
+
+    pub fn mark_cache_points(messages: &[Value], points: &[usize]) -> Vec<Value> {
+        let mut out = messages.to_vec();
+        for point in points {
+            if let Some(message) = out.get_mut(*point)
+                && let Some(content) = message.get_mut("content").and_then(Value::as_array_mut)
+                && let Some(last) = content.last_mut()
+            {
+                last["cache_control"] = json!({"type":"ephemeral"});
+            }
+        }
+        out
+    }
+
     pub fn body(req: &ProviderRequest) -> Value {
+        Self::body_with_points(req).0
+    }
+
+    fn body_with_points(req: &ProviderRequest) -> (Value, Vec<usize>) {
         let cfg = &req.cfg;
         let model = cfg
             .get("model")
@@ -91,7 +168,10 @@ impl AnthropicProvider {
                 .starts_with("claude-haiku-5")
             || crate::config::base_model(model)
                 .to_ascii_lowercase()
-                .starts_with("claude-fable-5");
+                .starts_with("claude-fable-5")
+            || crate::config::base_model(model)
+                .to_ascii_lowercase()
+                .starts_with("claude-mythos");
         for i in 0..messages.len() {
             let valid_system = system_role
                 && (i + 1 == messages.len()
@@ -100,6 +180,8 @@ impl AnthropicProvider {
                 messages[i]["role"] = json!("user");
             }
         }
+        let points = Self::cache_points(&req.request_ends, &messages);
+        let messages = Self::mark_cache_points(&messages, &points);
         let mut body = json!({
             "model": model,
             "max_tokens": cfg.get("max_output_tokens").and_then(Value::as_u64).unwrap_or_else(||max_tokens(model)),
@@ -154,7 +236,7 @@ impl AnthropicProvider {
                 body[k] = v.clone();
             }
         }
-        body
+        (body, points)
     }
 }
 
@@ -198,6 +280,7 @@ impl Provider for AnthropicProvider {
             || lower.starts_with("claude-sonnet-5")
             || lower.starts_with("claude-haiku-5")
             || lower.starts_with("claude-fable-5")
+            || lower.starts_with("claude-mythos")
             || regex::Regex::new(r"^claude-(?:opus|sonnet|haiku|fable)-(?:[6-9]|\d{2,})")
                 .unwrap()
                 .is_match(&lower);
@@ -377,17 +460,8 @@ impl Provider for AnthropicProvider {
             .unwrap_or(self.api_base())
             .trim_end_matches('/');
         let url = format!("{base}/v1/messages");
-        let body = Self::body(&req);
-        req.record_request(
-            &body,
-            "messages",
-            Some(vec![
-                body.get("system")
-                    .and_then(Value::as_array)
-                    .map(|_| 0)
-                    .unwrap_or(0),
-            ]),
-        );
+        let (body, points) = Self::body_with_points(&req);
+        req.record_request(&body, "messages", Some(points));
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::CONTENT_TYPE,

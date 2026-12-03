@@ -189,3 +189,23 @@ fn compaction_is_strictly_opt_in_and_rejects_boolean_budgets() {
             .is_ok()
     );
 }
+
+#[test]
+fn anthropic_marks_prior_request_end_as_cache_breakpoint() {
+    let messages = vec![
+        json!({"role":"user","content":[{"type":"text","text":"one"}]}),
+        json!({"role":"assistant","content":[{"type":"text","text":"two"}]}),
+        json!({"role":"user","content":[{"type":"text","text":"three"}]}),
+    ];
+    let points = freehand::providers::anthropic::AnthropicProvider::cache_points(&[2], &messages);
+    assert_eq!(points, vec![1]);
+    let marked =
+        freehand::providers::anthropic::AnthropicProvider::mark_cache_points(&messages, &points);
+    assert_eq!(
+        marked[1]
+            .pointer("/content/0/cache_control/type")
+            .and_then(Value::as_str),
+        Some("ephemeral")
+    );
+    assert!(marked[2].pointer("/content/0/cache_control").is_none());
+}

@@ -189,23 +189,45 @@ pub async fn http_request(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if ctype.to_ascii_lowercase().starts_with("text/event-stream") {
-        let text = resp.text().await?;
-        for line in text.lines() {
-            if let Some(data) = line.strip_prefix("data:")
-                && let Ok(v) = serde_json::from_str::<Value>(data.trim())
-                && v.get("id").and_then(Value::as_u64) == Some(id)
-            {
-                if let Some(err) = v.get("error") {
-                    bail!("MCP error: {err}")
+    let is_sse = ctype
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("text/event-stream");
+    if is_sse {
+        use futures_util::StreamExt;
+        let parsed = tokio::time::timeout(Duration::from_secs(30), async {
+            let mut dec = crate::providers::sse::SseDecoder::new();
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.context("read MCP event stream")?;
+                for ev in dec.push(&chunk) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&ev.data)
+                        && v.get("id").and_then(Value::as_u64) == Some(id)
+                    {
+                        return Ok(v);
+                    }
                 }
-                return Ok((
-                    v.get("result").cloned().unwrap_or_else(|| json!({})),
-                    session,
-                ));
             }
+            for ev in dec.finish() {
+                if let Ok(v) = serde_json::from_str::<Value>(&ev.data)
+                    && v.get("id").and_then(Value::as_u64) == Some(id)
+                {
+                    return Ok(v);
+                }
+            }
+            bail!("MCP stream ended before response")
+        })
+        .await
+        .context("MCP request timed out")??;
+        if let Some(err) = parsed.get("error") {
+            bail!("MCP error: {err}")
         }
-        bail!("MCP stream ended before response")
+        Ok((
+            parsed.get("result").cloned().unwrap_or_else(|| json!({})),
+            session,
+        ))
     } else {
         let v: Value = resp.json().await?;
         if let Some(err) = v.get("error") {
@@ -286,8 +308,12 @@ pub async fn tools(name: &str, tool: Option<&str>) -> Result<Value> {
     if cfg.get("url").is_some() {
         let url = cfg.get("url").and_then(Value::as_str).unwrap().to_string();
         let headers = cfg.get("headers").cloned().unwrap_or_else(|| json!({}));
-        let (_init, _session) =
+        let (_init, session) =
             http_request(&url, headers.clone(), "initialize", init_params(), 1).await?;
+        let mut headers = headers;
+        if let Some(sid) = session {
+            headers["Mcp-Session-Id"] = json!(sid);
+        }
         let mut cursor = Value::Null;
         let mut all = Vec::new();
         for page in 0..50 {
@@ -350,9 +376,13 @@ pub async fn call(name: &str, tool: &str, args: Value) -> Result<String> {
         let headers = cfg.get("headers").cloned().unwrap_or_else(|| json!({}));
         let (_init, session) =
             http_request(&url, headers.clone(), "initialize", init_params(), 1).await?;
+        let mut call_headers = headers.clone();
+        if let Some(sid) = &session {
+            call_headers["Mcp-Session-Id"] = json!(sid);
+        }
         let (r, _) = http_request(
             &url,
-            headers.clone(),
+            call_headers,
             "tools/call",
             json!({"name":tool,"arguments":args}),
             2,

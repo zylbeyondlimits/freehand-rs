@@ -99,7 +99,22 @@ fn notify_macos(title: &str, body: &str) {
         .status();
 }
 
-fn run_editor_suspended(guard: &mut TerminalGuard, path: &Path, initial: &str) -> Result<String> {
+async fn next_event(events: &mut Option<EventStream>) -> Option<std::io::Result<Event>> {
+    match events.as_mut() {
+        Some(e) => e.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn run_editor_suspended(
+    guard: &mut TerminalGuard,
+    events: &mut Option<EventStream>,
+    path: &Path,
+    initial: &str,
+) -> Result<String> {
+    // The crossterm reader thread must not hold stdin while the editor owns the terminal,
+    // and it cannot survive SIGSTOP; drop it before leaving and recreate it after.
+    events.take();
     guard.restore();
     let result = open_editor_text(path, initial);
     enable_raw_mode()?;
@@ -109,10 +124,12 @@ fn run_editor_suspended(guard: &mut TerminalGuard, path: &Path, initial: &str) -
         execute!(out, EnableMouseCapture)?;
     }
     guard.terminal.clear()?;
+    *events = Some(EventStream::new());
     result
 }
 
-fn suspend_and_resume(guard: &mut TerminalGuard) -> Result<()> {
+fn suspend_and_resume(guard: &mut TerminalGuard, events: &mut Option<EventStream>) -> Result<()> {
+    events.take();
     guard.restore();
     unsafe {
         libc::raise(libc::SIGSTOP);
@@ -124,6 +141,7 @@ fn suspend_and_resume(guard: &mut TerminalGuard) -> Result<()> {
         execute!(out, EnableMouseCapture)?;
     }
     guard.terminal.clear()?;
+    *events = Some(EventStream::new());
     Ok(())
 }
 
@@ -448,11 +466,38 @@ fn render_picker(f: &mut ratatui::Frame<'_>, active: &ActivePicker) {
     );
 }
 
+fn render_session_history(scroll: &mut Scrollback, root: &Path) {
+    let messages = crate::fs_util::read_json(&root.join("messages.json"))
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let start = messages.len().saturating_sub(50);
+    for m in &messages[start..] {
+        match m.get("kind").and_then(Value::as_str) {
+            Some("user") => {
+                let text = m.get("text").and_then(Value::as_str).unwrap_or("");
+                if !text.is_empty() {
+                    scroll.push(Line::from(format!("› {text}")));
+                }
+            }
+            Some("assistant") => {
+                let text = m.get("text").and_then(Value::as_str).unwrap_or("");
+                if !text.is_empty() {
+                    scroll.push_markdown(text);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn apply_picker_choice(
     active: ActivePicker,
     root: &mut PathBuf,
     input: &mut Input,
     status: &mut String,
+    scroll: &mut Scrollback,
 ) {
     let Some(choice) = active.picker.choose() else {
         *status = "no selection".into();
@@ -468,6 +513,10 @@ fn apply_picker_choice(
         PickerAction::Resume(paths) => {
             if let Some(path) = paths.get(&choice) {
                 *root = path.clone();
+                // Reload the conversation view and working directory context for the new
+                // session; stale content from the previous session must not survive.
+                *scroll = Scrollback::new(20_000);
+                render_session_history(scroll, root);
                 *status = format!("resumed {}", root.display());
             } else {
                 *status = "session not found".into();
@@ -653,7 +702,10 @@ async fn run_turn(
         let result = agent.run(None).await.map_err(|e| e.to_string());
         crate::session::update_meta(&root, &agent).ok();
         let _ = crate::snapshots::finish_for(&root);
-        forward.abort();
+        // The agent produces no more events once run returns; dropping it closes the channel
+        // so the forwarder drains whatever is still queued instead of losing it to an abort.
+        drop(agent);
+        let _ = forward.await;
         result
     }
     .await;
@@ -722,7 +774,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("session is already in use: {e}"))?;
     let mut guard = TerminalGuard::new(mouse)?;
     let theme = theme::detect_nonblocking();
-    let mut events = EventStream::new();
+    let mut events = Some(EventStream::new());
     let workdir = crate::session::load_config(root)
         .ok()
         .and_then(|c| c.get("workdir").and_then(Value::as_str).map(str::to_string))
@@ -874,7 +926,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             f.set_cursor_position((x.min(chunks[1].right().saturating_sub(1)), chunks[1].y + 1));
         })?;
         tokio::select! {
-            Some(Ok(ev)) = events.next() => {
+            Some(Ok(ev)) = next_event(&mut events) => {
                 match ev {
                     Event::Key(KeyEvent { code, modifiers, .. }) => {
                         if active_picker.is_some() {
@@ -885,7 +937,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 }
                                 KeyCode::Enter => {
                                     if let Some(active) = active_picker.take() {
-                                        apply_picker_choice(active, &mut current_root, &mut input, &mut status);
+                                        apply_picker_choice(active, &mut current_root, &mut input, &mut status, &mut scroll);
                                     }
                                 }
                                 KeyCode::Up => active_picker.as_mut().unwrap().picker.move_up(),
@@ -900,7 +952,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                         }
                         match (code, modifiers) {
                             (KeyCode::Char('z'), m) if m.contains(KeyModifiers::CONTROL) => {
-                                if let Err(e) = suspend_and_resume(&mut guard) { status = format!("resume failed: {e}"); }
+                                if let Err(e) = suspend_and_resume(&mut guard, &mut events) { status = format!("resume failed: {e}"); }
                             }
                             (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => {
                                 if running { cancel.cancel(); status = "cancelling…".into(); } else { break; }
@@ -954,7 +1006,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                     }
                                     text = text.trim().to_string();
                                     if text.starts_with('/') {
-                                        let handled = handle_command(&text, &mut current_root, &mut scroll, &mut status, &mut input, &mut mouse_enabled, &mut guard, tx.clone(), &mut active_picker).await;
+                                        let handled = handle_command(&text, &mut current_root, &mut scroll, &mut status, &mut input, &mut mouse_enabled, &mut guard, tx.clone(), &mut active_picker, &mut events).await;
                                         if handled == "quit" { break; }
                                         if let Some(prompt) = handled.strip_prefix("submit:") {
                                             let prompt = prompt.to_string();
@@ -1043,7 +1095,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             }
                             (KeyCode::Char('g'), m) if m.contains(KeyModifiers::CONTROL) => {
                                 let path = std::env::temp_dir().join(format!("freehand-input-{}.txt", std::process::id()));
-                                match run_editor_suspended(&mut guard, &path, &input.text) {
+                                match run_editor_suspended(&mut guard, &mut events, &path, &input.text) {
                                     Ok(text) => { input.text = text.trim_end().to_string(); input.cursor = input.text.len(); }
                                     Err(e) => status = format!("editor failed: {e}"),
                                 }
@@ -1318,6 +1370,7 @@ async fn handle_command(
     guard: &mut TerminalGuard,
     notice_tx: tokio::sync::mpsc::UnboundedSender<AgentMsg>,
     active_picker: &mut Option<ActivePicker>,
+    events: &mut Option<EventStream>,
 ) -> String {
     let aliased;
     let text = if text.starts_with("/clear") {
@@ -1372,20 +1425,22 @@ async fn handle_command(
             }));
         }
         "/undo" => {
-            let done = crate::session::load_config(root)
+            let workdir = crate::session::load_config(root)
                 .ok()
-                .and_then(|c| c.get("workdir").and_then(Value::as_str).map(str::to_string))
-                .and_then(|w| {
-                    crate::snapshots::Snapshots::new(root, Path::new(&w))
-                        .ok()?
-                        .undo()
-                        .ok()
-                })
-                .unwrap_or(false);
-            *status = if done {
-                "undo applied".into()
-            } else {
-                "nothing to undo".into()
+                .and_then(|c| c.get("workdir").and_then(Value::as_str).map(str::to_string));
+            *status = match workdir {
+                None => "no workdir configured".into(),
+                Some(w) => match crate::snapshots::Snapshots::new(root, Path::new(&w)) {
+                    Err(e) => format!("undo failed: {e}"),
+                    Ok(snaps) => match snaps.undo() {
+                        Ok(true) => "undo applied".into(),
+                        Ok(false) => "nothing to undo".into(),
+                        Err(e) => {
+                            scroll.push(Line::from(format!("[undo failed] {e}")));
+                            format!("undo failed: {e}")
+                        }
+                    },
+                },
             };
         }
         "/export" => {
@@ -1397,7 +1452,7 @@ async fn handle_command(
         "/context" => {
             let path = root.join("transcript.json");
             let initial = std::fs::read_to_string(&path).unwrap_or_default();
-            match run_editor_suspended(guard, &path, &initial) {
+            match run_editor_suspended(guard, events, &path, &initial) {
                 Ok(_) => *status = "context edited; the next turn adopts transcript.json".into(),
                 Err(e) => *status = format!("editor failed: {e}"),
             }

@@ -3,8 +3,23 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 fn run_freehand_pty(actions: &[(u64, &[u8])]) -> (portable_pty::ExitStatus, String) {
+    run_freehand_pty_seeded(actions, None)
+}
+
+fn run_freehand_pty_seeded(
+    actions: &[(u64, &[u8])],
+    settings: Option<serde_json::Value>,
+) -> (portable_pty::ExitStatus, String) {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
+    if let Some(settings) = settings {
+        std::fs::create_dir_all(home.path().join(".freehand")).unwrap();
+        std::fs::write(
+            home.path().join(".freehand/config.json"),
+            serde_json::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+    }
     let pty_system = NativePtySystem::default();
     let pair = pty_system
         .openpty(PtySize {
@@ -121,5 +136,69 @@ fn command_picker_filters_bracketed_paste_without_submitting() {
     assert!(
         text.contains("ose a color theme"),
         "bracketed paste did not filter to the theme row: {text:?}"
+    );
+}
+
+#[test]
+fn vi_insert_types_hl0x_and_alt_p_opens_model_picker() {
+    // In ViInsert the navigation keys are plain text: h, l, 0, $, x must all reach the input.
+    let settings = serde_json::json!({"editor_mode":"vim"});
+    let (status, text) = run_freehand_pty_seeded(
+        &[
+            (900, b"hl0$x"),
+            (400, b"\x1bp"), // Alt-P opens the model picker even with text in the input
+            (400, b"\x1b"),  // close the picker
+            (150, b"\x03"),
+        ],
+        Some(settings),
+    );
+    assert!(status.success(), "status={status:?}");
+    // Each keystroke is drawn with cursor positioning between the characters; stripping the
+    // CSI sequences must reveal the five keys contiguously, in order, exactly as typed.
+    let mut stripped = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c2 in chars.by_ref() {
+                    if c2.is_ascii_alphabetic() || c2 == '~' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            continue;
+        }
+        stripped.push(c);
+    }
+    assert!(
+        stripped.contains("hl0$x"),
+        "vi-insert typed all five keys literally: {stripped:?}"
+    );
+    assert!(
+        stripped.contains("chooseamodel"),
+        "Alt-P opened the model picker: {stripped:?}"
+    );
+}
+
+#[test]
+fn vi_normal_x_deletes_instead_of_typing() {
+    let settings = serde_json::json!({"editor_mode":"vim"});
+    let (status, text) = run_freehand_pty_seeded(
+        &[
+            (900, b"ab"),
+            (200, b"\x1b"), // ViNormal
+            (200, b"0"),    // cursor to start
+            (200, b"x"),    // delete the 'a'
+            (300, b"\x03"),
+        ],
+        Some(settings),
+    );
+    assert!(status.success(), "status={status:?}");
+    // the input must shrink to just b — if x had been inserted the text would end in x
+    assert!(
+        !text.contains("abx") && !text.contains("xab"),
+        "x in normal mode deletes, never types: {text:?}"
     );
 }

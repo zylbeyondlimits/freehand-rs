@@ -129,7 +129,9 @@ use std::sync::RwLock;
 
 /// The active palette's syntax roles, installed by the TUI on startup and on /theme changes.
 /// Keys are the base16-ocean semantic colors syntect emits; values are our palette hexes.
-static ROLES: RwLock<Option<Vec<((u8, u8, u8), (u8, u8, u8), bool)>>> = RwLock::new(None);
+type RoleEntry = ((u8, u8, u8), (u8, u8, u8), bool);
+type RoleMap = Vec<RoleEntry>;
+static ROLES: RwLock<Option<RoleMap>> = RwLock::new(None);
 
 fn hex_rgb(hex: &str) -> (u8, u8, u8) {
     let h = hex.trim_start_matches('#');
@@ -172,7 +174,7 @@ fn remap(r: u8, g: u8, b: u8) -> ((u8, u8, u8), bool) {
         && let Some(map) = slot.as_ref()
     {
         // nearest-entry match tolerates syntect's slight theme variations
-        let mut best: Option<&((u8, u8, u8), (u8, u8, u8), bool)> = None;
+        let mut best: Option<&RoleEntry> = None;
         let mut best_d = i64::MAX;
         for entry in map.iter() {
             let (fr, fg, fb) = entry.0;

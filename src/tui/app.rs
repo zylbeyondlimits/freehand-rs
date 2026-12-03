@@ -12,7 +12,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Stdout};
@@ -145,54 +145,13 @@ fn suspend_and_resume(guard: &mut TerminalGuard, events: &mut Option<EventStream
     Ok(())
 }
 
-struct ToolTail {
-    path: PathBuf,
-    command: String,
-    modified: Option<std::time::SystemTime>,
-    len: u64,
-    cache: String,
-}
+/// Ctrl+O expansion marker: when present, the latest tool's bounded output tail renders
+/// inline in the activity area even while idle.
+struct ToolTail;
 
 impl ToolTail {
-    fn new(path: PathBuf, command: String) -> Self {
-        Self {
-            path,
-            command,
-            modified: None,
-            len: 0,
-            cache: String::new(),
-        }
-    }
-    fn refresh(&mut self) {
-        let meta = std::fs::metadata(&self.path).ok();
-        let modified = meta.as_ref().and_then(|m| m.modified().ok());
-        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        if meta.is_none() {
-            self.cache = "[output file is not available yet]".into();
-            self.modified = None;
-            self.len = 0;
-            return;
-        }
-        if self.modified == modified && self.len == len {
-            return;
-        }
-        self.modified = modified;
-        self.len = len;
-        self.cache = match crate::bash::read_tail_bounded(&self.path, 64 * 1024) {
-            Ok(mut tail) => {
-                if tail.starts_with("$ ")
-                    && let Some((_, rest)) = tail.split_once('\n')
-                {
-                    tail = rest.to_string();
-                }
-                if tail.is_empty() {
-                    "[no output yet]".into()
-                } else {
-                    tail
-                }
-            }
-            Err(e) => format!("[output tail unavailable: {e}]"),
-        };
+    fn new(_path: PathBuf, _command: String) -> Self {
+        ToolTail
     }
 }
 
@@ -1188,7 +1147,6 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                 }
                 let mut rest = logical;
                 while !rest.is_empty() {
-                    let mut used = 0usize;
                     let mut byte_at = rest.len();
                     let mut cells = 0usize;
                     for (i, ch) in rest.char_indices() {
@@ -1198,8 +1156,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             break;
                         }
                         cells += w;
-                        used = i + ch.len_utf8();
-                        byte_at = used;
+                        byte_at = i + ch.len_utf8();
                     }
                     if rest.len() <= byte_at {
                         input_rows.push(rest.to_string());
@@ -1396,26 +1353,27 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                         }
                     }
                 }
-                if expanded && !busy {
-                    if let Some((_, ref command)) = latest_tool {
-                        let first = command.lines().next().unwrap_or("");
+                if expanded
+                    && !busy
+                    && let Some((_, ref command)) = latest_tool
+                {
+                    let first = command.lines().next().unwrap_or("");
+                    lines.push(Line::from(vec![
+                        Span::styled("│  ", rule_style),
+                        Span::styled("$ ", Style::default().fg(pal.color("shell"))),
+                        Span::raw(layout_fit(
+                            first,
+                            (width as usize).saturating_sub(8).max(12),
+                        )),
+                    ]));
+                    for line in &tail_lines {
                         lines.push(Line::from(vec![
-                            Span::styled("│  ", rule_style),
-                            Span::styled("$ ", Style::default().fg(pal.color("shell"))),
-                            Span::raw(layout_fit(
-                                first,
-                                (width as usize).saturating_sub(8).max(12),
-                            )),
+                            Span::styled("│    ", rule_style),
+                            Span::styled(
+                                layout_fit(line, (width as usize).saturating_sub(8).max(12)),
+                                dim,
+                            ),
                         ]));
-                        for line in &tail_lines {
-                            lines.push(Line::from(vec![
-                                Span::styled("│    ", rule_style),
-                                Span::styled(
-                                    layout_fit(line, (width as usize).saturating_sub(8).max(12)),
-                                    dim,
-                                ),
-                            ]));
-                        }
                     }
                 }
                 if let Some((ref note, _)) = edit_flash {

@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -160,10 +160,10 @@ fn spawn_process_group(
     env: &HashMap<String, String>,
 ) -> Result<Child> {
     let mut cmd = Command::new(shell);
-    cmd.args(["-lc", &format!("{wrapped} 2>&1")])
+    cmd.args(["-lc", wrapped])
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd.env_clear().envs(env);
     unsafe {
@@ -198,7 +198,12 @@ fn wait_child(
     let mut kill_sent = false;
     loop {
         if let Some(status) = child.try_wait()? {
-            return Ok((status.code().unwrap_or(-1), kill_sent));
+            if term_sent {
+                // The login shell may exit promptly on SIGTERM while a child traps it. Finish the bounded cleanup
+                // of the whole process group instead of leaving that grandchild behind.
+                kill_group(child.id() as i32, libc::SIGKILL);
+            }
+            return Ok((status.code().unwrap_or(-1), term_sent || kill_sent));
         }
         if cancel.is_some_and(|c| c.is_cancelled()) || start.elapsed() >= timeout {
             let pgid = child.id() as i32;
@@ -233,9 +238,6 @@ pub fn execute(
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let shell = modern_bash();
-    let wrapped = login_command_preserving_path(command);
-    let mut child = spawn_process_group(&shell, &wrapped, cwd, &env)?;
     let mut capture = OpenOptions::new()
         .create(true)
         .write(true)
@@ -243,74 +245,40 @@ pub fn execute(
         .open(output_path)?;
     writeln!(capture, "$ {command}")?;
     capture.flush()?;
-    let mut stdout = child.stdout.take().context("capture bash stdout")?;
-    let output_file = output_path.to_path_buf();
-    let reader = std::thread::spawn(move || {
-        let mut total = 0u64;
-        let mut omitted = 0u64;
-        let mut buf = [0u8; 8192];
-        let mut first = true;
-        loop {
-            match stdout.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total += n as u64;
-                    let skip_prefix = first && buf.starts_with(b"$ ");
-                    first = false;
-                    let mut slice = &buf[..n];
-                    if skip_prefix {
-                        // The command line is already written by us. Do not try to strip a variable amount here;
-                        // it is harmless for a command echoing itself at byte one to be retained.
-                    }
-                    let room = MAX_CAPTURE_BYTES
-                        .saturating_sub(capture.stream_position().unwrap_or(0) as usize);
-                    if room > 0 {
-                        let take = room.min(slice.len());
-                        let _ = capture.write_all(&slice[..take]);
-                        if take < slice.len() {
-                            omitted += (slice.len() - take) as u64;
-                        }
-                    } else {
-                        omitted += slice.len() as u64;
-                    }
-                    slice = &[];
-                    let _ = slice;
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = capture.flush();
-        (total, omitted, output_file)
-    });
+    drop(capture);
+
+    let shell = modern_bash();
+    let inner = login_command_preserving_path(command);
+    // Redirect inside the login shell rather than through a pipe. A detached background child therefore cannot keep
+    // a pipe open forever and make the harness wait for output after the foreground shell has exited.
+    let wrapped = format!(
+        "exec >> {} 2>&1\n{inner}",
+        shell_quote(&output_path.to_string_lossy())
+    );
+    let mut child = spawn_process_group(&shell, &wrapped, cwd, &env)?;
     let timeout = Duration::from_secs(timeout_s);
     let start = Instant::now();
     let cancel_ref = cancel.as_ref();
     let (code, killed) = wait_child(&mut child, timeout, cancel_ref)?;
     let duration = start.elapsed().as_secs_f64();
-    // The shell has exited. Do not wait for a background grandchild that inherited the pipe; the reader finishes
-    // when that descriptor closes and never blocks the agent.
-    drop(reader);
-    // If cancellation is requested, surface a distinct error after reaping the process group.
     if cancel.is_some_and(|c| c.is_cancelled()) {
         anyhow::bail!("cancelled");
     }
-    let meta = fs::metadata(output_path).ok();
-    let size = meta.map(|m| m.len()).unwrap_or(0);
+    let size = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
     let raw = read_bounded_head_tail(output_path, 2_000_000)?;
     let mut text = String::from_utf8_lossy(&raw).replace('\0', "");
     let prefix = format!("$ {command}\n");
     if text.starts_with(&prefix) {
         text = text[prefix.len()..].to_string();
     }
-    let (total, omitted, _) = (size, 0u64, output_path.to_path_buf());
     Ok(BashOutcome {
         exit_code: code,
         killed,
         duration_s: duration,
         output: text,
         full_output_path: output_path.to_path_buf(),
-        bytes_written: total,
-        bytes_omitted: omitted,
+        bytes_written: size,
+        bytes_omitted: size.saturating_sub(4_000_000),
     })
 }
 

@@ -206,6 +206,11 @@ impl Agent {
         )
     }
 
+    #[doc(hidden)]
+    pub fn validate_call_for_test(&self, call: &Value) -> Result<(String, u64, String), String> {
+        self.validate_call(call)
+    }
+
     fn validate_call(&self, call: &Value) -> Result<(String, u64, String), String> {
         let raw = call
             .get("arguments")
@@ -621,11 +626,11 @@ impl Agent {
                     if self.cancel.is_cancelled(){self.status="cancelled".into();anyhow::bail!("cancelled")}
                     let result_item=self.execute_call(c,&hooks).await;
                     self.transcript.items.push(result_item);
-                    // Checkpoint after each completed tool call, not only after the whole turn.
-                    let _=self.transcript.save(false);
                     if let Some(edit)=self.transcript.load_if_edited()? {
                         self.emit(json!({"type":"context_edit","before":edit.before,"after":edit.after,"tail":edit.tail,"bytes_before":edit.bytes_before,"bytes_after":edit.bytes_after,"error":edit.error}));
                     }
+                    // Checkpoint after each completed tool call, not only after the whole turn.
+                    let _=self.transcript.save(false);
                     self.flush_notes();
                 }
                 if self.provider.name()==providers::ANTHROPIC {

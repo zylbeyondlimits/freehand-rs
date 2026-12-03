@@ -1,0 +1,131 @@
+use freehand::{bash, compaction, config, fs_util, transcript::Transcript};
+use serde_json::json;
+use std::collections::HashMap;
+use std::time::Duration;
+
+#[test]
+fn atomic_json_roundtrip_preserves_exact_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let value = json!({"known":1,"unknown":{"x":[1,2,3]}});
+    let raw = fs_util::atomic_write_json(&path, &value).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), raw);
+    let read: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(read, value);
+}
+
+#[test]
+fn malformed_edit_restores_valid_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Transcript::new(dir.path());
+    t.items.push(json!({"role":"user","content":"hello"}));
+    t.save(true).unwrap();
+    std::fs::write(&t.path, b"not json").unwrap();
+    let edit = t.load_if_edited().unwrap().unwrap();
+    assert!(edit.error.is_some());
+    let raw = std::fs::read(&t.path).unwrap();
+    assert!(Transcript::parse_items(&raw).is_ok());
+    assert_eq!(t.items.len(), 1);
+}
+
+#[test]
+fn bare_array_and_missing_last_good_are_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("transcript.json"),
+        r#"[{"role":"user","content":"x"}]"#,
+    )
+    .unwrap();
+    let mut t = Transcript::new(dir.path());
+    assert!(t.load_initial().unwrap());
+    assert_eq!(t.items.len(), 1);
+    assert!(t.last_good_items().is_none());
+}
+
+#[test]
+fn cjk_aware_estimate_is_larger_for_cjk() {
+    let ascii = compaction::estimate(&json!("abcd"));
+    let cjk = compaction::estimate(&json!(
+        "\u{4f60}\u{597d}\u{4e16}\u{754c}\u{6d4b}\u{8bd5}\u{5b57}\u{7b26}"
+    ));
+    assert_eq!(ascii, 1);
+    assert!(cjk >= 6);
+}
+
+#[test]
+fn strict_timeout_type_rejects_bool() {
+    let cfg = json!({"bash_timeout_s":120});
+    let root = tempfile::tempdir().unwrap();
+    let agent_cfg = config::merge_defaults(&cfg);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let agent = freehand::agent::Agent::new(
+            root.path(),
+            agent_cfg,
+            false,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+        let call = json!({"arguments":r#"{"command":"true","timeout_s":true}"#});
+        assert!(agent.validate_call_for_test(&call).is_err());
+    });
+}
+
+#[test]
+fn bash_does_not_hang_on_background_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.txt");
+    let started = std::time::Instant::now();
+    let r = bash::execute(
+        "(sleep 30 >/dev/null 2>&1 &) ; echo done",
+        5,
+        dir.path(),
+        &out,
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(r.exit_code, 0);
+    assert!(r.output.contains("done"));
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn bash_timeout_kills_process_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("marker");
+    let out = dir.path().join("out.txt");
+    let cmd = format!(
+        "bash -c 'trap \"\" TERM; echo $$ > {}; sleep 30' & sleep 30",
+        marker.display()
+    );
+    let r = bash::execute(&cmd, 1, dir.path(), &out, HashMap::new(), None).unwrap();
+    assert!(r.killed);
+    std::thread::sleep(Duration::from_millis(1200));
+    // The process group is dead, so a child that survived only because of a TERM trap cannot keep running.
+    assert!(marker.exists());
+    let pid = std::fs::read_to_string(&marker).unwrap().trim().to_string();
+    let status = std::process::Command::new("kill")
+        .args(["-0", &pid])
+        .status()
+        .unwrap();
+    assert!(!status.success());
+}
+
+#[test]
+fn missing_workdir_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.txt");
+    assert!(
+        bash::execute(
+            "true",
+            1,
+            &dir.path().join("missing"),
+            &out,
+            HashMap::new(),
+            None
+        )
+        .is_err()
+    );
+}

@@ -1,0 +1,24 @@
+pub mod agent;
+pub mod auth;
+pub mod bash;
+pub mod calltrace;
+pub mod cli;
+pub mod clipboard;
+pub mod commands;
+pub mod compaction;
+pub mod config;
+pub mod export;
+pub mod fs_util;
+pub mod hooks;
+pub mod mcp;
+pub mod meter;
+pub mod prompt;
+pub mod providers;
+pub mod session;
+pub mod snapshots;
+pub mod stats;
+pub mod transcript;
+pub mod tui;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const JSON_SCHEMA: u32 = 1;

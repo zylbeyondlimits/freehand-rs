@@ -91,19 +91,28 @@ impl Snapshots {
             let Ok(rd) = fs::read_dir(&dir) else { continue };
             for entry in rd.flatten() {
                 let path = entry.path();
+                // symlink_metadata semantics: never descend through symlinked directories.
+                let Ok(ftype) = entry.file_type() else {
+                    continue;
+                };
                 let Ok(rel) = path.strip_prefix(&self.workdir) else {
                     continue;
                 };
                 let rels =
-                    rel.to_string_lossy().replace('\\', "/") + if path.is_dir() { "/" } else { "" };
+                    rel.to_string_lossy().replace('\\', "/") + if ftype.is_dir() { "/" } else { "" };
                 if EXCLUDES.iter().any(|e| {
-                    (e.ends_with('/') && rels.starts_with(e.trim_end_matches('/')))
+                    // Directory excludes match whole path components only, so build/
+                    // never swallows build.rs or matching names at other depths.
+                    (e.ends_with('/') && {
+                        let name = e.trim_end_matches('/');
+                        rel.components().any(|c| c.as_os_str().to_str() == Some(name))
+                    })
                         || (!e.ends_with('/')
                             && glob::Pattern::new(e).ok().is_some_and(|p| p.matches(&rels)))
                 }) {
                     continue;
                 }
-                if path.is_dir() {
+                if ftype.is_dir() {
                     stack.push(path);
                 } else if entry
                     .metadata()
@@ -313,7 +322,7 @@ impl Snapshots {
             anyhow::bail!(String::from_utf8_lossy(&out.stderr).to_string());
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        let parts: Vec<&str> = text.split(' ').filter(|p| !p.is_empty()).collect();
+        let parts: Vec<&str> = text.split('\0').filter(|p| !p.is_empty()).collect();
         Ok(parts
             .chunks(2)
             .filter(|c| c.len() == 2)

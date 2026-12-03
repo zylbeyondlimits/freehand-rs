@@ -3,25 +3,40 @@ use std::path::PathBuf;
 pub async fn index_files(root: PathBuf, limit: usize) -> Vec<PathBuf> {
     tokio::task::spawn_blocking(move || {
         let mut out = Vec::new();
-        for p in glob::glob(&root.join("**/*").to_string_lossy())
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
+        // Prune heavy vendor/build directories during traversal; globbing **/* would
+        // still walk every file inside them before filtering.
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
             if out.len() >= limit {
                 break;
             }
-            if p.is_file()
-                && !p.components().any(|c| {
-                    matches!(
-                        c.as_os_str().to_str(),
-                        Some("target" | "node_modules" | ".git")
-                    )
-                })
-            {
-                out.push(p)
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let path = e.path();
+                let name = e.file_name();
+                let Ok(meta) = e.metadata() else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    if !matches!(
+                        name.to_str(),
+                        Some("target" | "node_modules" | ".git" | ".freehand" | "dist" | "build")
+                    ) {
+                        stack.push(path);
+                    }
+                } else if meta.is_file()
+                    && let Ok(rel) = path.strip_prefix(&root)
+                {
+                    out.push(rel.to_path_buf());
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
             }
         }
+        out.sort();
         out
     })
     .await

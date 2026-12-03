@@ -82,10 +82,10 @@ impl Store {
     }
     pub fn host_id(&self) -> Result<String> {
         let path = self.root.join("host_id");
-        if let Ok(v) = fs::read_to_string(&path) {
-            if v.trim().starts_with("urn:uuid:") {
-                return Ok(v.trim().to_string());
-            }
+        if let Ok(v) = fs::read_to_string(&path)
+            && v.trim().starts_with("urn:uuid:")
+        {
+            return Ok(v.trim().to_string());
         }
         let value = format!("urn:uuid:{}", uuid::Uuid::new_v4());
         self.write_private(path, &(value.clone() + "\n"))?;
@@ -228,10 +228,10 @@ impl Store {
 }
 
 pub fn api_key(env_name: &str) -> Option<String> {
-    if let Ok(v) = std::env::var(env_name) {
-        if !v.trim().is_empty() {
-            return Some(v);
-        }
+    if let Ok(v) = std::env::var(env_name)
+        && !v.trim().is_empty()
+    {
+        return Some(v);
     }
     Store::default()
         .read()
@@ -315,7 +315,7 @@ async fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<Value> {
         let code = crate::providers::error_code(&text).unwrap_or_else(|| "no error code".into());
         bail!("token endpoint failed (HTTP {}, {code})", status.as_u16());
     }
-    Ok(serde_json::from_str(&text).context("token endpoint returned invalid JSON")?)
+    serde_json::from_str(&text).context("token endpoint returned invalid JSON")
 }
 
 fn apply_token_response(acct: &mut Value, token: &Value) -> Result<()> {
@@ -607,29 +607,24 @@ pub async fn logout() -> Result<bool> {
             acct.get("client_id")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-        ) {
-            if let Ok(discovery) = reqwest::Client::new()
-                .get(format!("{}/.well-known/openid-configuration", auth_base()))
-                .send()
-                .await
-                .and_then(|r| r.error_for_status())
-            {
-                if let Ok(meta) = discovery.json::<Value>().await {
-                    if let Some(endpoint) = meta.get("revocation_endpoint").and_then(Value::as_str)
-                    {
-                        revoked = post_form(
-                            endpoint,
-                            &[
-                                ("token", &refresh),
-                                ("token_type_hint", "refresh_token"),
-                                ("client_id", &client),
-                            ],
-                        )
-                        .await
-                        .is_ok();
-                    }
-                }
-            }
+        ) && let Ok(discovery) = reqwest::Client::new()
+            .get(format!("{}/.well-known/openid-configuration", auth_base()))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            && let Ok(meta) = discovery.json::<Value>().await
+            && let Some(endpoint) = meta.get("revocation_endpoint").and_then(Value::as_str)
+        {
+            revoked = post_form(
+                endpoint,
+                &[
+                    ("token", &refresh),
+                    ("token_type_hint", "refresh_token"),
+                    ("client_id", &client),
+                ],
+            )
+            .await
+            .is_ok();
         }
         if let Some(obj) = acct.as_object_mut() {
             for key in ["access_token", "refresh_token", "id_token", "expires_at"] {

@@ -547,6 +547,8 @@ fn apply_picker_choice(
 }
 
 enum AgentMsg {
+    Text(String),
+    Reasoning(String),
     Line(String),
     Tool {
         line: String,
@@ -599,17 +601,25 @@ async fn run_turn(
         let tx_events = tx.clone();
         let forward = tokio::spawn(async move {
             while let Some(v) = rx.recv().await {
+                if v.get("type").and_then(Value::as_str) == Some("text") {
+                    let _ = tx_events.send(AgentMsg::Text(
+                        v.get("delta")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    ));
+                    continue;
+                }
+                if v.get("type").and_then(Value::as_str) == Some("reasoning") {
+                    let _ = tx_events.send(AgentMsg::Reasoning(
+                        v.get("delta")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    ));
+                    continue;
+                }
                 let line = match v.get("type").and_then(Value::as_str) {
-                    Some("text") => v
-                        .get("delta")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    Some("reasoning") => v
-                        .get("delta")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
                     Some("tool_start") => format!(
                         "\n$ {}",
                         v.get("args")
@@ -762,6 +772,8 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut title_spawned = false;
     let mut show_tools = true;
     let mut latest_tool: Option<(PathBuf, String)> = None;
+    let mut stream_text = String::new();
+    let mut stream_reasoning = String::new();
     let mut tail_view: Option<ToolTail> = None;
     let mut active_picker: Option<ActivePicker> = None;
     if let Ok(mut agent_probe) = crate::transcript::Transcript::new(&current_root)
@@ -1169,6 +1181,21 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             }
             Some(msg) = rx.recv() => {
                 match msg {
+                    AgentMsg::Text(delta) => {
+                        stream_text += &delta;
+                        scroll.set_stream(&stream_text.clone(), true);
+                    }
+                    AgentMsg::Reasoning(delta) => {
+                        stream_reasoning += &delta;
+                        let show = crate::config::load_settings()
+                            .get("show_thinking")
+                            .and_then(Value::as_str)
+                            .unwrap_or("titles")
+                            != "off";
+                        if show && stream_text.is_empty() {
+                            scroll.set_stream(&format!("*{}*", stream_reasoning.clone()), true);
+                        }
+                    }
                     AgentMsg::Line(line) => {
                         scroll.push_markdown(&line);
                     }
@@ -1199,7 +1226,17 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 if crate::config::load_settings().get("notifications").and_then(Value::as_bool).unwrap_or(true) {
                                     notify_macos("Freehand", if reply.trim().is_empty() { "turn completed" } else { reply.lines().next().unwrap_or("turn completed") });
                                 }
-                                if !reply.trim().is_empty() { scroll.push_markdown(&reply); }
+                                if scroll.streaming() {
+                                    // Streamed deltas already form the reply block; finish it in place.
+                                    if !reply.trim().is_empty() {
+                                        scroll.set_stream(&reply, true);
+                                    }
+                                    scroll.end_stream();
+                                } else if !reply.trim().is_empty() {
+                                    scroll.push_markdown(&reply);
+                                }
+                                stream_text.clear();
+                                stream_reasoning.clear();
                             }
                             Err(e) => { status = format!("error: {e}"); scroll.push(Line::from(format!("[error] {e}"))); }
                         }

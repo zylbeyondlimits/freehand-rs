@@ -98,17 +98,17 @@ impl Snapshots {
                 let Ok(rel) = path.strip_prefix(&self.workdir) else {
                     continue;
                 };
-                let rels =
-                    rel.to_string_lossy().replace('\\', "/") + if ftype.is_dir() { "/" } else { "" };
+                let rels = rel.to_string_lossy().replace('\\', "/")
+                    + if ftype.is_dir() { "/" } else { "" };
                 if EXCLUDES.iter().any(|e| {
                     // Directory excludes match whole path components only, so build/
                     // never swallows build.rs or matching names at other depths.
                     (e.ends_with('/') && {
                         let name = e.trim_end_matches('/');
-                        rel.components().any(|c| c.as_os_str().to_str() == Some(name))
-                    })
-                        || (!e.ends_with('/')
-                            && glob::Pattern::new(e).ok().is_some_and(|p| p.matches(&rels)))
+                        rel.components()
+                            .any(|c| c.as_os_str().to_str() == Some(name))
+                    }) || (!e.ends_with('/')
+                        && glob::Pattern::new(e).ok().is_some_and(|p| p.matches(&rels)))
                 }) {
                     continue;
                 }

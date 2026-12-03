@@ -34,7 +34,10 @@ fn read_request(stream: &mut std::net::TcpStream) -> Value {
     serde_json::from_slice(&buf[header_end..header_end + len]).unwrap()
 }
 
-fn serve(count: usize, respond: impl Fn(usize, &Value) -> String + Send + 'static) -> (String, Arc<Mutex<Vec<Value>>>, std::thread::JoinHandle<()>) {
+fn serve(
+    count: usize,
+    respond: impl Fn(usize, &Value) -> String + Send + 'static,
+) -> (String, Arc<Mutex<Vec<Value>>>, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -97,7 +100,12 @@ async fn chat_multiturn_preserves_tool_call_id_and_captures_streaming_usage() {
         } else {
             let chunk = json!({"choices":[{"index":0,"delta":{"content":"chat done"},"finish_reason":null}]});
             let fin = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
-            chat_sse(&[chunk, fin], Some(json!({"prompt_tokens":100,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":30}})))
+            chat_sse(
+                &[chunk, fin],
+                Some(
+                    json!({"prompt_tokens":100,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":30}}),
+                ),
+            )
         }
     });
     let home = tempfile::tempdir().unwrap();
@@ -138,7 +146,10 @@ async fn chat_multiturn_preserves_tool_call_id_and_captures_streaming_usage() {
 fn anthropic_sse(events: &[(&str, Value)]) -> String {
     let mut out = String::new();
     for (kind, data) in events {
-        out += &format!("event: {kind}\ndata: {}\n\n", serde_json::to_string(data).unwrap());
+        out += &format!(
+            "event: {kind}\ndata: {}\n\n",
+            serde_json::to_string(data).unwrap()
+        );
     }
     out
 }
@@ -150,23 +161,62 @@ async fn anthropic_streams_deltas_and_survives_midturn_transcript_shrink() {
         if n == 0 {
             let shrink = "python3 -c 'import json,os; p=os.environ[\"FREEHAND_SESSION\"]+\"/transcript.json\"; d=json.load(open(p)); d[\"items\"]=d[\"items\"][:1]; open(p,\"w\").write(json.dumps(d))'";
             anthropic_sse(&[
-                ("message_start", json!({"type":"message_start","message":{"usage":{"input_tokens":50,"cache_read_input_tokens":200,"cache_creation_input_tokens":40}}})),
-                ("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}})),
-                ("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"reasoning part"}})),
-                ("content_block_stop", json!({"type":"content_block_stop","index":0})),
-                ("content_block_start", json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}})),
-                ("content_block_delta", json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":serde_json::to_string(&json!({"command":shrink,"timeout_s":9})).unwrap()}})),
-                ("content_block_stop", json!({"type":"content_block_stop","index":1})),
-                ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}})),
+                (
+                    "message_start",
+                    json!({"type":"message_start","message":{"usage":{"input_tokens":50,"cache_read_input_tokens":200,"cache_creation_input_tokens":40}}}),
+                ),
+                (
+                    "content_block_start",
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+                ),
+                (
+                    "content_block_delta",
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"reasoning part"}}),
+                ),
+                (
+                    "content_block_stop",
+                    json!({"type":"content_block_stop","index":0}),
+                ),
+                (
+                    "content_block_start",
+                    json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}}),
+                ),
+                (
+                    "content_block_delta",
+                    json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":serde_json::to_string(&json!({"command":shrink,"timeout_s":9})).unwrap()}}),
+                ),
+                (
+                    "content_block_stop",
+                    json!({"type":"content_block_stop","index":1}),
+                ),
+                (
+                    "message_delta",
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}),
+                ),
                 ("message_stop", json!({"type":"message_stop"})),
             ])
         } else {
             anthropic_sse(&[
-                ("message_start", json!({"type":"message_start","message":{"usage":{"input_tokens":10}}})),
-                ("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})),
-                ("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"anthropic done"}})),
-                ("content_block_stop", json!({"type":"content_block_stop","index":0})),
-                ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}})),
+                (
+                    "message_start",
+                    json!({"type":"message_start","message":{"usage":{"input_tokens":10}}}),
+                ),
+                (
+                    "content_block_start",
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                ),
+                (
+                    "content_block_delta",
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"anthropic done"}}),
+                ),
+                (
+                    "content_block_stop",
+                    json!({"type":"content_block_stop","index":0}),
+                ),
+                (
+                    "message_delta",
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}),
+                ),
                 ("message_stop", json!({"type":"message_stop"})),
             ])
         }
@@ -188,15 +238,21 @@ async fn anthropic_streams_deltas_and_survives_midturn_transcript_shrink() {
     assert_eq!(reply, "anthropic done");
     join.join().unwrap();
     let bodies = bodies.lock().unwrap();
-    assert_eq!(bodies.len(), 2, "no panic on mid-turn shrink; second call happened");
+    assert_eq!(
+        bodies.len(),
+        2,
+        "no panic on mid-turn shrink; second call happened"
+    );
     // Canonical Anthropic input total = uncached + cache read + cache creation.
     assert_eq!(agent.usage.input, 50 + 200 + 40 + 10);
     assert_eq!(agent.usage.cached, 200);
     assert_eq!(agent.usage.cache_write, 40);
     // Grouped tool_result blocks in one user message for parallel use.
     let msgs = bodies[1].get("messages").and_then(Value::as_array).unwrap();
-    assert!(msgs.iter().any(|m| m
-        .get("content")
-        .and_then(Value::as_array)
-        .is_some_and(|a| a.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")))));
+    assert!(msgs.iter().any(
+        |m| m.get("content").and_then(Value::as_array).is_some_and(|a| {
+            a.iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        })
+    ));
 }

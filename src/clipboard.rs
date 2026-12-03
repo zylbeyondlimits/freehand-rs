@@ -74,11 +74,14 @@ pub fn paste_image(max_bytes: usize) -> Result<Option<(String, Vec<u8>)>> {
         ("TIFF", "clip.tiff"),
     ] {
         let path = tmp.path().join(name);
-        let escaped = path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped = path
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         let script = format!(
             "set f to (open for access POSIX file \"{}\" with write permission)\ntry\nwrite (the clipboard as «class {}») to f\nend try\nclose access f",
-            escaped,
-            class
+            escaped, class
         );
         let _ = std::process::Command::new("osascript")
             .args(["-e", &script])

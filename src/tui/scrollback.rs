@@ -7,6 +7,7 @@ struct ScrollBlock {
     id: u64,
     text: String,
     markdown: bool,
+    stream: bool,
 }
 
 /// Bounded, virtualized scrollback. Logical blocks retain their source text; terminal-width wrapping is cached per
@@ -56,6 +57,44 @@ impl Scrollback {
         self.push_block(text.into(), true);
     }
 
+    /// Append into the active streaming block instead of fragmenting scrollback with one
+    /// markdown block per token. The wrapped cache for the block is invalidated per update.
+    pub fn set_stream(&mut self, text: &str, markdown: bool) {
+        if let Some(back) = self.blocks.back_mut()
+            && back.stream
+        {
+            self.bytes = self.bytes.saturating_sub(back.text.len());
+            back.text = text.to_string();
+            self.bytes += back.text.len();
+            let id = back.id;
+            self.cache.retain(|(k, _), _| *k != id);
+            return;
+        }
+        let bytes = text.len();
+        let id = self.next_id;
+        self.next_id += 1;
+        self.blocks.push_back(ScrollBlock {
+            id,
+            text: text.to_string(),
+            markdown,
+            stream: true,
+        });
+        self.bytes += bytes;
+        self.prune();
+    }
+
+    pub fn end_stream(&mut self) {
+        if let Some(back) = self.blocks.back_mut()
+            && back.stream
+        {
+            back.stream = false;
+        }
+    }
+
+    pub fn streaming(&self) -> bool {
+        self.blocks.back().is_some_and(|b| b.stream)
+    }
+
     fn push_block(&mut self, mut text: String, markdown: bool) {
         if text.len() > self.max_bytes / 4 {
             let keep = self.max_bytes / 4;
@@ -68,7 +107,12 @@ impl Scrollback {
         let bytes = text.len();
         let id = self.next_id;
         self.next_id += 1;
-        self.blocks.push_back(ScrollBlock { id, text, markdown });
+        self.blocks.push_back(ScrollBlock {
+            id,
+            text,
+            markdown,
+            stream: false,
+        });
         self.bytes += bytes;
         self.prune();
     }

@@ -23,6 +23,22 @@ pub fn detect_nonblocking() -> Theme {
         .and_then(|v| v.rsplit(';').next().map(str::to_string))
         .and_then(|v| v.parse::<u8>().ok())
         .map(|bg| bg < 8)
+        .or_else(|| {
+            if std::env::consts::OS != "macos" {
+                return None;
+            }
+            std::process::Command::new("defaults")
+                .args(["read", "-g", "AppleInterfaceStyle"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .eq_ignore_ascii_case("dark")
+                })
+        })
         .unwrap_or(true);
     if dark {
         Theme {

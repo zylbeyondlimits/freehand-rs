@@ -86,6 +86,30 @@ pub fn error_code(body: &str) -> Option<String> {
     }
 }
 
+/// Canonical hyphenated lowercase form of a session UUID for cache-affinity headers and
+/// `prompt_cache_key`. Non-UUID ids pass through unchanged: dropping the affinity signal
+/// entirely would be worse than sending a non-canonical one.
+pub fn canonical_session_id(session_id: &str) -> String {
+    uuid::Uuid::parse_str(session_id)
+        .map(|u| u.hyphenated().to_string())
+        .unwrap_or_else(|_| session_id.to_string())
+}
+
+/// Whether prompt-caching affinity is enabled (default true; explicitly `false` disables).
+pub fn prompt_cache_enabled(cfg: &Value) -> bool {
+    cfg.get("prompt_cache_key")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// Lowercase host of an api_base URL, empty when unparseable.
+pub fn api_host(api_base: &str) -> String {
+    url::Url::parse(api_base)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default()
+}
+
 pub type RequestRecordSender = UnboundedSender<(Value, String, Option<Vec<usize>>)>;
 pub type SteerInbox = Arc<Mutex<VecDeque<(String, Vec<Value>)>>>;
 
@@ -135,7 +159,7 @@ pub trait Provider: Send + Sync {
     fn add_note(&self, items: &mut Vec<Value>, text: &str) {
         items.push(self.note(text));
     }
-    fn add_note_for_model(&self, items: &mut Vec<Value>, text: &str, _model: &str) {
+    fn add_note_for_model(&self, items: &mut Vec<Value>, text: &str, _model: &str, _api_base: &str) {
         self.add_note(items, text);
     }
     fn tool_result(&self, call_id: &str, output: &str) -> Value;

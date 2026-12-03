@@ -688,11 +688,27 @@ impl Provider for ChatProvider {
                     .map_err(|_| ProviderError::Other("invalid authorization header".into()))?,
             );
         }
+        if super::prompt_cache_enabled(&cfg) {
+            // OpenAI-compatible gateways (LiteLLM, vLLM, local proxies) key their KV affinity
+            // on x-session-id; session_id is the same signal for proxies that mirror the
+            // Responses header. OpenRouter rejects or strips unknown headers, so it only
+            // gets the portable one.
+            let canonical = super::canonical_session_id(&req.session_id);
+            if let Ok(v) = canonical.parse() {
+                headers.insert("x-session-id", v);
+            }
+            let host = super::api_host(base);
+            if !host.contains("openrouter.ai")
+                && let Ok(v) = canonical.parse()
+            {
+                headers.insert("session_id", v);
+            }
+        }
         let mut body = Self::body(&req);
         req.record_request(&body, "messages", None);
         let response = client()
             .post(&url)
-            .headers(headers)
+            .headers(headers.clone())
             .json(&body)
             .send()
             .await
@@ -711,17 +727,9 @@ impl Provider for ChatProvider {
             if matches!(status.as_u16(), 400 | 422) && body.get("stream_options").is_some() {
                 body.as_object_mut().unwrap().remove("stream_options");
                 req.record_request(&body, "messages", None);
-                let mut headers2 = reqwest::header::HeaderMap::new();
-                headers2.insert(
-                    reqwest::header::CONTENT_TYPE,
-                    "application/json".parse().unwrap(),
-                );
-                if let Some(token) = &req.token {
-                    headers2.insert(
-                        reqwest::header::AUTHORIZATION,
-                        format!("Bearer {token}").parse().unwrap(),
-                    );
-                }
+                // Reuse the original headers verbatim: they already carry content-type, auth,
+                // and the session-affinity headers this retry must not silently drop.
+                let headers2 = headers.clone();
                 let response2 = client()
                     .post(&url)
                     .headers(headers2)

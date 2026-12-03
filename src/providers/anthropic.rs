@@ -42,6 +42,24 @@ fn adaptive(model: &str) -> bool {
     low.starts_with("claude-") && !NO_ADAPTIVE_THINKING.iter().any(|x| low.starts_with(x))
 }
 
+/// Models that accept mid-conversation `role: "system"` messages at all. Whether they may
+/// actually go on the wire also depends on the endpoint — gateways never see them.
+pub fn takes_system(model: &str) -> bool {
+    let lower = crate::config::base_model(model).to_ascii_lowercase();
+    lower.starts_with("claude-opus-4")
+        || lower.starts_with("claude-sonnet-4")
+        || lower.starts_with("claude-haiku-4")
+        || lower.starts_with("claude-fable-")
+        || lower.starts_with("claude-opus-5")
+        || lower.starts_with("claude-sonnet-5")
+        || lower.starts_with("claude-haiku-5")
+        || lower.starts_with("claude-fable-5")
+        || lower.starts_with("claude-mythos")
+        || regex::Regex::new(r"^claude-(?:opus|sonnet|haiku|fable)-(?:[6-9]|\d{2,})")
+            .unwrap()
+            .is_match(&lower)
+}
+
 fn max_tokens(model: &str) -> u64 {
     if adaptive(model) { 128000 } else { 64000 }
 }
@@ -109,7 +127,12 @@ impl AnthropicProvider {
             && last.get("cache_control").is_none()
     }
 
-    pub fn cache_points(ends: &[usize], messages: &[Value]) -> Vec<usize> {
+    /// Choose message indexes for ephemeral cache breakpoints. `budget` is the number of
+    /// breakpoints still available after the fixed ones on the system block and the tools
+    /// array; breakpoints already inside `messages` count against it too. Candidates are the
+    /// recorded ends of earlier requests plus the tail of the current request itself, so the
+    /// newest prefix is always cached for the next turn.
+    pub fn cache_points(ends: &[usize], messages: &[Value], budget: usize) -> Vec<usize> {
         let used = messages
             .iter()
             .map(|m| {
@@ -123,18 +146,20 @@ impl AnthropicProvider {
                     .unwrap_or(0)
             })
             .sum::<usize>();
+        let remaining = budget.saturating_sub(used);
         let mut points = Vec::new();
         let mut unique: Vec<usize> = ends.to_vec();
+        unique.push(messages.len());
         unique.sort_unstable();
         unique.dedup();
         for end in unique.into_iter().rev() {
-            if points.len() >= CACHE_BREAKPOINTS.saturating_sub(1 + used) {
+            if points.len() >= remaining {
                 break;
             }
-            if messages.len() < 2 {
+            if messages.is_empty() {
                 break;
             }
-            let mut i = end.saturating_sub(1).min(messages.len() - 2) as isize;
+            let mut i = end.saturating_sub(1).min(messages.len() - 1) as isize;
             while i >= 0 && !Self::cacheable(&messages[i as usize]) {
                 i -= 1;
             }
@@ -170,21 +195,17 @@ impl AnthropicProvider {
             .and_then(Value::as_str)
             .unwrap_or("claude-opus-5-5");
         let mut messages = Self::sendable(&req.items);
-        let system_role = crate::config::base_model(model)
-            .to_ascii_lowercase()
-            .starts_with("claude-opus-5")
-            || crate::config::base_model(model)
-                .to_ascii_lowercase()
-                .starts_with("claude-sonnet-5")
-            || crate::config::base_model(model)
-                .to_ascii_lowercase()
-                .starts_with("claude-haiku-5")
-            || crate::config::base_model(model)
-                .to_ascii_lowercase()
-                .starts_with("claude-fable-5")
-            || crate::config::base_model(model)
-                .to_ascii_lowercase()
-                .starts_with("claude-mythos");
+        // Mid-conversation system messages only survive on the wire when BOTH the endpoint
+        // is api.anthropic.com itself AND the model takes them: gateways (Kiro, Bedrock,
+        // LiteLLM) reject them, hoist them into the top-level system prompt, or reorder them
+        // across turns, any of which destroys the KV prefix cache. Everywhere else they ride
+        // as ordinary user text blocks.
+        let direct = super::api_host(
+            cfg.get("api_base")
+                .and_then(Value::as_str)
+                .unwrap_or("https://api.anthropic.com"),
+        ) == "api.anthropic.com";
+        let system_role = direct && takes_system(model);
         for i in 0..messages.len() {
             let valid_system = system_role
                 && (i + 1 == messages.len()
@@ -193,15 +214,24 @@ impl AnthropicProvider {
                 messages[i]["role"] = json!("user");
             }
         }
-        let points = Self::cache_points(&req.request_ends, &messages);
+        // Fixed breakpoints: one on the system block, one on the last tool entry. They are
+        // part of the wire body itself (not the recorded cache_points, which only cover the
+        // message list), so the trace rebuild stays byte-exact without special-casing.
+        let fixed = usize::from(!req.prompt.is_empty()) + usize::from(!req.tools.is_empty());
+        let budget = CACHE_BREAKPOINTS.saturating_sub(fixed);
+        let points = Self::cache_points(&req.request_ends, &messages, budget);
         let messages = Self::mark_cache_points(&messages, &points);
         let adapt = adaptive(model);
+        let system = if req.prompt.is_empty() {
+            json!("")
+        } else {
+            json!([{"type":"text","text":req.prompt,"cache_control":{"type":"ephemeral"}}])
+        };
         let mut body = json!({
             "model": model,
             "max_tokens": cfg.get("max_output_tokens").and_then(Value::as_u64).unwrap_or_else(||max_tokens(model)),
-            "system": req.prompt,
+            "system": system,
             "messages": messages,
-            "cache_control": {"type":"ephemeral"},
             "stream": cfg.get("stream").and_then(Value::as_bool).unwrap_or(true),
         });
         if !req.tools.is_empty() {
@@ -216,6 +246,9 @@ impl AnthropicProvider {
                     obj.retain(|_, v| !v.is_null());
                 }
                 tools.push(x);
+            }
+            if let Some(last) = tools.last_mut() {
+                last["cache_control"] = json!({"type":"ephemeral"});
             }
             body["tools"] = json!(tools);
             if cfg.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false) {
@@ -290,20 +323,18 @@ impl Provider for AnthropicProvider {
     fn note(&self, text: &str) -> Value {
         json!({"role":"user","content":[{"type":"text","text":text}]})
     }
-    fn add_note_for_model(&self, items: &mut Vec<Value>, text: &str, model: &str) {
-        let lower = crate::config::base_model(model).to_ascii_lowercase();
-        let takes_system = lower.starts_with("claude-opus-4")
-            || lower.starts_with("claude-sonnet-4")
-            || lower.starts_with("claude-haiku-4")
-            || lower.starts_with("claude-fable-")
-            || lower.starts_with("claude-opus-5")
-            || lower.starts_with("claude-sonnet-5")
-            || lower.starts_with("claude-haiku-5")
-            || lower.starts_with("claude-fable-5")
-            || lower.starts_with("claude-mythos")
-            || regex::Regex::new(r"^claude-(?:opus|sonnet|haiku|fable)-(?:[6-9]|\d{2,})")
-                .unwrap()
-                .is_match(&lower);
+    fn add_note_for_model(&self, items: &mut Vec<Value>, text: &str, model: &str, api_base: &str) {
+        // Gateways never receive mid-conversation system messages, so the transcript does
+        // not grow them either: keeping the note in plain user form from the start avoids a
+        // wire/transcript shape mismatch on every later turn.
+        // An unset api_base means the provider default — api.anthropic.com itself.
+        let effective = if api_base.trim().is_empty() {
+            "https://api.anthropic.com"
+        } else {
+            api_base
+        };
+        let direct = super::api_host(effective) == "api.anthropic.com";
+        let takes_system = direct && takes_system(model);
         let existing_system = items
             .last()
             .filter(|i| i.get("role").and_then(Value::as_str) == Some("system"))
@@ -495,6 +526,18 @@ impl Provider for AnthropicProvider {
                     .parse()
                     .map_err(|_| ProviderError::Other("invalid API key header".into()))?,
             );
+        }
+        if super::prompt_cache_enabled(&cfg) {
+            let canonical = super::canonical_session_id(&req.session_id);
+            if let Ok(v) = canonical.parse() {
+                headers.insert("x-session-id", v);
+            }
+            // api.anthropic.com ignores session_id; gateways key their affinity on it.
+            if super::api_host(base) != "api.anthropic.com"
+                && let Ok(v) = canonical.parse()
+            {
+                headers.insert("session_id", v);
+            }
         }
         let response = client()
             .post(&url)

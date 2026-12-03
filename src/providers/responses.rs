@@ -101,12 +101,8 @@ impl ResponsesProvider {
             }
             body["include"] = json!(["reasoning.encrypted_content"]);
         }
-        if cfg
-            .get("prompt_cache_key")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
-        {
-            body["prompt_cache_key"] = json!(req.session_id);
+        if super::prompt_cache_enabled(cfg) {
+            body["prompt_cache_key"] = json!(super::canonical_session_id(&req.session_id));
         }
         if let Some(max) = cfg
             .get("max_output_tokens")
@@ -690,14 +686,18 @@ impl Provider for ResponsesProvider {
                     .map_err(|_| ProviderError::Other("invalid authorization header".into()))?,
             );
         }
-        if cfg
-            .get("prompt_cache_key")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
-            && let Ok(uuid) = uuid::Uuid::parse_str(&req.session_id)
-            && let Ok(v) = uuid.to_string().parse()
-        {
-            headers.insert("session_id", v);
+        if super::prompt_cache_enabled(&cfg) {
+            let canonical = super::canonical_session_id(&req.session_id);
+            if let Ok(v) = canonical.parse() {
+                headers.insert("session_id", v);
+            }
+            // Gateways and proxies key their affinity on x-session-id; api.openai.com ignores it.
+            let host = super::api_host(base);
+            if host != "api.openai.com"
+                && let Ok(v) = canonical.parse()
+            {
+                headers.insert("x-session-id", v);
+            }
         }
         let body = Self::body(&req);
         if Self::steerable(&req) {

@@ -328,6 +328,28 @@ impl ResponsesProvider {
         Ok(out)
     }
 
+    fn restore_steer_inbox(
+        inbox: &Option<super::SteerInbox>,
+        accepted: &mut Vec<String>,
+        pending: &mut Vec<String>,
+    ) {
+        // Texts popped but never consumed by a completed chain response must survive a fallback
+        // to HTTPS: pushing them back in original order lets the next attempt deliver them.
+        if let Some(inbox) = inbox
+            && let Ok(mut q) = inbox.lock()
+        {
+            for text in accepted
+                .drain(..)
+                .chain(pending.drain(..))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                q.push_front((text, vec![]));
+            }
+        }
+    }
+
     async fn send_ws(
         req: ProviderRequest,
         url: &str,
@@ -409,11 +431,32 @@ impl ResponsesProvider {
             tokio::select! {
                 _ = interval.tick() => {},
                 msg = socket.next() => {
-                    let Some(msg) = msg else { return Err(ProviderError::StreamInterrupted("the WebSocket closed before the response finished".into())); };
-                    if req.cancel.is_cancelled() { let _ = socket.close(None).await; return Err(ProviderError::Cancelled); }
-                    let msg = msg.map_err(|e| ProviderError::Network(e.to_string()))?;
-                    let text = match msg { Message::Text(t) => t.to_string(), Message::Close(_) => return Err(ProviderError::StreamInterrupted("the WebSocket closed before the response finished".into())), _ => continue };
+                    let Some(msg) = msg else {
+                        Self::restore_steer_inbox(&req.steer_inbox, &mut accepted, &mut pending);
+                        return Err(ProviderError::StreamInterrupted("the WebSocket closed before the response finished".into()));
+                    };
+                    if req.cancel.is_cancelled() {
+                        Self::restore_steer_inbox(&req.steer_inbox, &mut accepted, &mut pending);
+                        let _ = socket.close(None).await;
+                        return Err(ProviderError::Cancelled);
+                    }
+                    let msg = match msg {
+                        Ok(m) => m,
+                        Err(e) => {
+                            Self::restore_steer_inbox(&req.steer_inbox, &mut accepted, &mut pending);
+                            return Err(ProviderError::Network(e.to_string()));
+                        }
+                    };
+                    let text = match msg {
+                        Message::Text(t) => t.to_string(),
+                        Message::Close(_) => {
+                            Self::restore_steer_inbox(&req.steer_inbox, &mut accepted, &mut pending);
+                            return Err(ProviderError::StreamInterrupted("the WebSocket closed before the response finished".into()));
+                        }
+                        _ => continue,
+                    };
                     let Ok(d) = serde_json::from_str::<Value>(&text) else {
+                        Self::restore_steer_inbox(&req.steer_inbox, &mut accepted, &mut pending);
                         let _ = socket.close(None).await;
                         return Err(ProviderError::StreamInterrupted("the WebSocket sent invalid JSON".into()));
                     };
@@ -458,10 +501,15 @@ impl ResponsesProvider {
                         }
                         "response.failed" => {
                             let err = d.get("response").and_then(|r| r.get("error")).cloned().unwrap_or_else(|| json!({}));
+                            Self::restore_steer_inbox(&req.steer_inbox, &mut accepted, &mut pending);
                             let _ = socket.close(None).await;
                             return Err(ProviderError::StreamFailure { code: err.get("code").and_then(Value::as_str).map(str::to_string), body: json!({"error":err}).to_string(), retry_after: None });
                         }
-                        "error" => { let _ = socket.close(None).await; return Err(ProviderError::StreamFailure { code: d.get("code").and_then(Value::as_str).map(str::to_string), body: text.clone(), retry_after: None }); }
+                        "error" => {
+                            Self::restore_steer_inbox(&req.steer_inbox, &mut accepted, &mut pending);
+                            let _ = socket.close(None).await;
+                            return Err(ProviderError::StreamFailure { code: d.get("code").and_then(Value::as_str).map(str::to_string), body: text.clone(), retry_after: None });
+                        }
                         _ => {}
                     }
                     let _ = streaming;

@@ -1034,6 +1034,7 @@ impl Agent {
                 }
                 empty_streak=0;
                 self.execute_calls_parallel(&calls,&hooks).await?;
+                self.drain_steer_inbox();
                 self.append_status_note();
                 self.transcript.save(true)?;
                 hooks.run("post_turn",json!({"turn":self.turn,"tool_calls":calls.len()}),Some(&self.cancel));
@@ -1056,6 +1057,27 @@ impl Agent {
             let _ = self.transcript.save(false);
         }
         result
+    }
+
+    /// Mid-turn steering for providers without in-flight steering (everything except the
+    /// responses WebSocket): deliver queued person messages as user input between model calls.
+    fn drain_steer_inbox(&mut self) {
+        if !self.interactive {
+            return;
+        }
+        let mut drained = Vec::new();
+        if let Ok(mut q) = self.steer_inbox.lock() {
+            while let Some((text, images)) = q.pop_front() {
+                drained.push((text, images));
+            }
+        }
+        for (text, images) in drained {
+            let mut parts: Vec<Value> = vec![json!({"type":"input_text","text":text})];
+            parts.extend(images);
+            let msg = self.provider.user(&parts);
+            self.transcript.items.push(msg);
+            self.emit(json!({"type":"steer_delivered","turn":self.turn}));
+        }
     }
 
     fn account_usage(&mut self, usage: &Value) {

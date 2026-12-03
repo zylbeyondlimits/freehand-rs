@@ -406,3 +406,66 @@ async fn auth_auto_never_sends_chatgpt_oauth_token_to_custom_api_base() {
         headers[0]
     );
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn non_ws_provider_delivers_queued_midturn_messages_between_turns() {
+    let (base, bodies, join) = serve(2, move |n, _| {
+        if n == 0 {
+            let chunk = json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo t1\"}"}}]},"finish_reason":null}]});
+            let fin = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+            chat_sse(&[chunk, fin], None)
+        } else {
+            let chunk =
+                json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]});
+            let fin = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+            chat_sse(
+                &[chunk, fin],
+                Some(json!({"prompt_tokens":3,"completion_tokens":1})),
+            )
+        }
+    });
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("FREEHAND_HOME", home.path().join(".freehand"));
+    }
+    let cwd = tempfile::tempdir().unwrap();
+    let root = freehand::session::create(
+        cwd.path(),
+        "steer test",
+        false,
+        &json!({"provider":"openai-chat","api_base":base,"auth":"none","model":"gpt-5"}),
+    )
+    .unwrap();
+    let cfg = freehand::fs_util::read_json(&root.join("config.json"))
+        .unwrap()
+        .unwrap();
+    let mut agent = freehand::agent::Agent::new(
+        &root,
+        cfg,
+        true,
+        None,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
+    // The person types while turn 1 is in flight; a chat-completions provider cannot steer
+    // in flight, so the text must be delivered as user input before the next model call.
+    agent
+        .steer_inbox
+        .lock()
+        .unwrap()
+        .push_back(("steered mid-turn".to_string(), vec![]));
+    let reply = agent.run(Some(4)).await.unwrap();
+    assert_eq!(reply, "done");
+    join.join().unwrap();
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    let messages = bodies[1].get("messages").and_then(Value::as_array).unwrap();
+    assert!(
+        serde_json::to_string(messages)
+            .unwrap()
+            .contains("steered mid-turn"),
+        "turn-2 request carries the queued message: {}",
+        serde_json::to_string(messages).unwrap()
+    );
+}

@@ -135,6 +135,9 @@ pub trait Provider: Send + Sync {
     fn add_note(&self, items: &mut Vec<Value>, text: &str) {
         items.push(self.note(text));
     }
+    fn add_note_for_model(&self, items: &mut Vec<Value>, text: &str, _model: &str) {
+        self.add_note(items, text);
+    }
     fn tool_result(&self, call_id: &str, output: &str) -> Value;
     fn pair_calls(&self, items: &mut Vec<Value>, text: &str) -> usize;
     fn digest(&self, resp: &Value, keep_reasoning: bool) -> Digest;

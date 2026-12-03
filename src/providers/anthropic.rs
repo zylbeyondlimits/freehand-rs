@@ -164,14 +164,42 @@ impl Provider for AnthropicProvider {
         json!({"role":"user","content":content})
     }
     fn note(&self, text: &str) -> Value {
-        json!({"role":"system","content":[{"type":"text","text":text}]})
+        json!({"role":"user","content":[{"type":"text","text":text}]})
     }
-    fn add_note(&self, items: &mut Vec<Value>, text: &str) {
-        let n = items.len();
-        if n > 0 && items[n - 1].get("role").and_then(Value::as_str) == Some("user") {
-            items.push(json!({"role":"system","content":[{"type":"text","text":text}]}));
+    fn add_note_for_model(&self, items: &mut Vec<Value>, text: &str, model: &str) {
+        let lower = crate::config::base_model(model).to_ascii_lowercase();
+        let takes_system = lower.starts_with("claude-opus-4")
+            || lower.starts_with("claude-sonnet-4")
+            || lower.starts_with("claude-haiku-4")
+            || lower.starts_with("claude-fable-")
+            || lower.starts_with("claude-opus-5")
+            || lower.starts_with("claude-sonnet-5")
+            || lower.starts_with("claude-haiku-5")
+            || lower.starts_with("claude-fable-5")
+            || regex::Regex::new(r"^claude-(?:opus|sonnet|haiku|fable)-(?:[6-9]|\d{2,})")
+                .unwrap()
+                .is_match(&lower);
+        let existing_system = items
+            .last()
+            .filter(|i| i.get("role").and_then(Value::as_str) == Some("system"))
+            .and_then(|i| i.get("content"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if takes_system && let Some(existing) = existing_system {
+            let merged = format!("{existing}\n{text}");
+            if let Some(i) = items.last_mut() {
+                i["content"] = json!(merged);
+            }
+        } else if takes_system
+            && items
+                .last()
+                .and_then(|i| i.get("role"))
+                .and_then(Value::as_str)
+                == Some("user")
+        {
+            items.push(json!({"role":"system","content":text}));
         } else {
-            items.push(json!({"role":"user","content":[{"type":"text","text":text}]}));
+            items.push(self.note(text));
         }
     }
     fn tool_result(&self, call_id: &str, output: &str) -> Value {

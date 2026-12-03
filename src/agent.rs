@@ -207,7 +207,14 @@ impl Agent {
 
     fn flush_notes(&mut self) {
         while let Some(note) = self.notes.pop_front() {
-            self.provider.add_note(&mut self.transcript.items, &note);
+            let model = self
+                .config
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            self.provider
+                .add_note_for_model(&mut self.transcript.items, &note, &model);
         }
     }
 
@@ -392,7 +399,14 @@ impl Agent {
                     summary.trim(),
                     compaction::SUFFIX
                 );
-                self.provider.add_note(&mut self.transcript.items, &wrapped);
+                let model = self
+                    .config
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                self.provider
+                    .add_note_for_model(&mut self.transcript.items, &wrapped, &model);
                 // Move the summary before the retained suffix rather than after it.
                 let note = self.transcript.items.pop().unwrap();
                 self.transcript.items.insert(0, note);

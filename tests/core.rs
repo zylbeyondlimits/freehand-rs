@@ -142,12 +142,30 @@ fn snapshots_exclude_build_directories_and_reuse_unchanged_commit() {
     std::fs::create_dir_all(work.path().join("target")).unwrap();
     std::fs::write(work.path().join("target/generated.o"), b"binary").unwrap();
     std::fs::write(work.path().join("src.txt"), b"source").unwrap();
+    std::fs::write(work.path().join("large.bin"), vec![0u8; 1024 * 1024 + 1]).unwrap();
+    std::fs::create_dir_all(work.path().join("node_modules")).unwrap();
+    std::fs::write(work.path().join("node_modules/lib.js"), b"x").unwrap();
     let snap = freehand::snapshots::Snapshots::new(session.path(), work.path()).unwrap();
     let first = snap.snapshot("test").unwrap().unwrap();
     let diff = snap.diff().unwrap();
     assert!(!diff.contains("generated.o"), "{diff}");
     let second = snap.snapshot("test2").unwrap().unwrap();
     assert_eq!(first, second);
+    let tree = std::process::Command::new("git")
+        .args([
+            "--git-dir",
+            snap.repo.to_str().unwrap(),
+            "ls-tree",
+            "-r",
+            "--name-only",
+            "HEAD",
+        ])
+        .output()
+        .unwrap();
+    let names = String::from_utf8_lossy(&tree.stdout);
+    assert!(names.contains("src.txt"));
+    assert!(!names.contains("large.bin"));
+    assert!(!names.contains("node_modules/lib.js"));
 }
 
 #[test]

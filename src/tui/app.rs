@@ -18,7 +18,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 
@@ -253,6 +253,54 @@ fn open_editor_text(path: &Path, initial: &str) -> Result<String> {
     Ok(std::fs::read_to_string(path).unwrap_or_default())
 }
 
+fn rewind_latest(root: &Path, input: &mut Input) -> Result<String> {
+    let mut transcript = crate::transcript::Transcript::new(root);
+    transcript.load_initial()?;
+    let path = root.join("messages.json");
+    let mut messages = crate::fs_util::read_json(&path)?.unwrap_or_else(|| json!([]));
+    let Some(arr) = messages.as_array() else {
+        anyhow::bail!("messages.json is not an array");
+    };
+    let Some((pos, record)) = arr
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, e)| e.get("kind").and_then(Value::as_str) == Some("user"))
+    else {
+        anyhow::bail!("nothing to rewind yet");
+    };
+    let text = record
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let cut = record
+        .get("items")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or_else(|| {
+            transcript
+                .items
+                .iter()
+                .rposition(|item| {
+                    item.get("role").and_then(Value::as_str) == Some("user")
+                        && crate::providers::plain(item.get("content").unwrap_or(&Value::Null))
+                            .contains(&text)
+                })
+                .unwrap_or(transcript.items.len())
+        });
+    transcript.items.truncate(cut.min(transcript.items.len()));
+    transcript.save(true)?;
+    if let Some(a) = messages.as_array_mut() {
+        a.truncate(pos);
+    }
+    crate::fs_util::atomic_write_json(&path, &messages)?;
+    input.text = text.clone();
+    input.cursor = input.text.len();
+    input.history_pos = None;
+    Ok(text)
+}
+
 pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     install_panic_hook();
     let mut guard = TerminalGuard::new(mouse)?;
@@ -293,6 +341,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut pastes: HashMap<String, String> = HashMap::new();
     let mut next_image = 1usize;
     let mut next_paste = 1usize;
+    let mut last_esc: Option<Instant> = None;
     if let Ok(mut agent_probe) = crate::transcript::Transcript::new(&current_root)
         .load_initial()
         .map(|_| ())
@@ -374,7 +423,20 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 input.mode = super::input::InputMode::ViNormal;
                             }
                             (KeyCode::Esc, _) if running => { cancel.cancel(); status = "cancelling…".into(); }
-                            (KeyCode::Esc, _) if !input.text.is_empty() => { input.text.clear(); input.cursor = 0; }
+                            (KeyCode::Esc, _) if !input.text.is_empty() => { input.text.clear(); input.cursor = 0; last_esc = None; }
+                            (KeyCode::Esc, _) => {
+                                let now = Instant::now();
+                                if last_esc.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500)) {
+                                    match rewind_latest(&current_root, &mut input) {
+                                        Ok(text) => status = format!("rewound before “{}”; edit it or send it again", text.lines().next().unwrap_or("")),
+                                        Err(e) => status = e.to_string(),
+                                    }
+                                    last_esc = None;
+                                } else {
+                                    last_esc = Some(now);
+                                    status = "press Esc again to rewind the last message".into();
+                                }
+                            }
                             (KeyCode::Enter, _) => {
                                 if let Some(mut text) = input.submit() {
                                     for (token, body) in pastes.drain() {

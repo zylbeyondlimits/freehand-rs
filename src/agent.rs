@@ -176,15 +176,20 @@ impl Agent {
     }
 
     pub fn append_user(&mut self, text: &str) {
+        let items_before = self.transcript.items.len();
         let item = self
             .provider
             .user(&[json!({"type":"input_text","text":text})]);
         self.transcript.items.push(item);
-        let _ = crate::session::append_message(&self.root, json!({"kind":"user","text":text}));
+        let _ = crate::session::append_message(
+            &self.root,
+            json!({"kind":"user","text":text,"items":items_before}),
+        );
         self.mark_user_accepted();
     }
 
     pub fn append_user_parts(&mut self, parts: Vec<Value>) {
+        let items_before = self.transcript.items.len();
         let text = parts
             .iter()
             .filter(|p| p.get("type").and_then(Value::as_str) == Some("input_text"))
@@ -203,7 +208,7 @@ impl Agent {
         self.transcript.items.push(item);
         let _ = crate::session::append_message(
             &self.root,
-            json!({"kind":"user","text":text,"images":images}),
+            json!({"kind":"user","text":text,"images":images,"items":items_before}),
         );
         self.mark_user_accepted();
     }

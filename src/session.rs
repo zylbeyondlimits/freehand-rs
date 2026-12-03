@@ -155,7 +155,7 @@ pub fn create(cwd: &Path, task: &str, interactive: bool, overrides: &Value) -> R
     fs_util::atomic_write_json(&root.join("messages.json"), &json!([]))?;
     append_message(
         &root,
-        json!({"kind":"user","text":first_user_text(task),"context":task_text}),
+        json!({"kind":"user","text":first_user_text(task),"context":task_text,"items":0}),
     )?;
     fs_util::atomic_write_text(&root.join("log/journal.jsonl"), "")?;
     let info = json!({"id":id,"cwd":fs_util::canonicalize(cwd).to_string_lossy(),"project":cwd.file_name().and_then(|n|n.to_str()).unwrap_or(""),"created":chrono::Utc::now().to_rfc3339(),"interactive":interactive,"title":first_user_text(task),"preview":first_user_text(task)});

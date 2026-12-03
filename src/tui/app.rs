@@ -449,33 +449,74 @@ fn picker_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
     }
 }
 
-fn render_picker(f: &mut ratatui::Frame<'_>, active: &ActivePicker, _pal: &super::palette::Palette) {
+fn render_picker(f: &mut ratatui::Frame<'_>, active: &ActivePicker, pal: &super::palette::Palette) {
+    use ratatui::style::{Modifier, Style};
     let popup = picker_area(f.area());
     f.render_widget(Clear, popup);
     let picker = &active.picker;
     let rows = picker.filtered();
+    let dim = Style::default().fg(pal.color("dim"));
+    let rule = Style::default().fg(pal.color("rule"));
+    let accent = Style::default().fg(pal.color("accent"));
+    let band = Style::default().bg(pal.color("band"));
+    let width = popup.width as usize;
     let inner_height = popup.height.saturating_sub(4) as usize;
     let start = if picker.selected >= inner_height && inner_height > 0 {
         picker.selected + 1 - inner_height
     } else {
         0
     };
+    // Freehand's picker style: title row, hairline, rows with ❯ accent mark and band highlight
     let mut lines = vec![
-        Line::from(format!("filter: {}", picker.query)),
-        Line::from(""),
+        Line::from(vec![
+            Span::styled(" ", Style::default()),
+            Span::styled(picker.title.clone(), Style::default().add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(Span::styled("─".repeat(width), rule)),
     ];
+    if !picker.query.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled(" filter: ", dim),
+            Span::raw(picker.query.clone()),
+        ]));
+    }
+    let label_w = rows
+        .iter()
+        .map(|(n, _)| n.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(width.saturating_sub(16))
+        + 3;
     for (pos, (name, desc)) in rows.iter().enumerate().skip(start).take(inner_height) {
-        let marker = if pos == picker.selected { "›" } else { " " };
-        lines.push(Line::from(format!("{marker} {name:<24} {desc}")));
+        let selected = pos == picker.selected;
+        let mark = if selected { " ❯ " } else { "   " };
+        let padded = format!("{name:<label_w$}");
+        let mut spans = vec![Span::styled(mark, if selected { accent } else { Style::default() })];
+        if selected {
+            spans.push(Span::styled(
+                padded.clone(),
+                Style::default().fg(pal.color("accent")).add_modifier(Modifier::BOLD).bg(pal.color("band")),
+            ));
+            spans.push(Span::styled(desc.clone(), Style::default().fg(pal.color("accent")).bg(pal.color("band"))));
+            let used = 3 + label_w + desc.chars().count();
+            if width > used {
+                spans.push(Span::styled(" ".repeat(width - used), band));
+            }
+        } else {
+            spans.push(Span::raw(padded));
+            spans.push(Span::styled(desc.clone(), dim));
+        }
+        lines.push(Line::from(spans));
     }
     if rows.is_empty() {
-        lines.push(Line::from("  no matches"));
+        lines.push(Line::from(Span::styled("   no matches", dim)));
     }
-    let title = format!("{} — Enter selects, Esc closes", picker.title);
-    f.render_widget(
-        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title)),
-        popup,
-    );
+    lines.push(Line::from(Span::styled("─".repeat(width), rule)));
+    lines.push(Line::from(Span::styled(
+        format!(" {} of {} · ↑↓ move · enter select · esc cancel · type to filter", picker.selected + 1, rows.len()),
+        dim,
+    )));
+    f.render_widget(Paragraph::new(lines), popup);
 }
 
 fn render_session_history(scroll: &mut Scrollback, root: &Path) {

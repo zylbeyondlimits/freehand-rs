@@ -75,7 +75,6 @@ fn run_freehand_pty_seeded(
     (status, String::from_utf8_lossy(&output).to_string())
 }
 
-
 /// Strip CSI/OSC escape sequences so rendered text can be asserted contiguously.
 fn strip_ansi(text: &str) -> String {
     let mut stripped = String::new();
@@ -315,7 +314,12 @@ fn model_picker_fetches_live_gateway_models() {
     // Alt-P opens the picker; the background fetch merges the live rows in, and typing
     // a filter query narrows to them (they append after the cached rows).
     let (status, text) = run_freehand_pty_seeded(
-        &[(900, b"\x1bp"), (1200, b"mock"), (800, b"\x1b"), (250, b"\x03")],
+        &[
+            (900, b"\x1bp"),
+            (1200, b"mock"),
+            (800, b"\x1b"),
+            (250, b"\x03"),
+        ],
         Some(settings),
     );
     assert!(status.success(), "status={status:?}");

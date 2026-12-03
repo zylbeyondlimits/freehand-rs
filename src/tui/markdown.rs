@@ -145,18 +145,18 @@ fn hex_rgb(hex: &str) -> (u8, u8, u8) {
 /// functions/types -> code, errors -> err. Italic flags mark comment-mapped spans.
 pub fn set_palette(pal: &super::palette::Palette) {
     let pairs: Vec<(&str, &str, bool)> = vec![
-        ("#65737e", &pal.dim, true),   // comments (base03)
+        ("#65737e", &pal.dim, true),     // comments (base03)
         ("#b48ead", &pal.accent, false), // keywords (base0E)
-        ("#a3be8c", &pal.str_, false), // strings (base0B)
-        ("#d08770", &pal.num, false),  // numbers/constants (base09)
-        ("#8fa1b3", &pal.code, false), // functions/types (base0D)
-        ("#bf616a", &pal.err, false),  // errors/deletions (base08)
-        ("#ebcb8b", &pal.num, false),  // yellow constants (base0A)
-        ("#96b5b4", &pal.code, false), // cyan operators/types (base0C)
-        ("#4f5b66", &pal.dim, true),   // secondary comment gray (base02)
-        ("#c0c5ce", &pal.text, false), // plain foreground (base05)
-        ("#a7adba", &pal.text, false), // secondary foreground (base04)
-        ("#ab7967", &pal.num, false),  // brown constants (base0F)
+        ("#a3be8c", &pal.str_, false),   // strings (base0B)
+        ("#d08770", &pal.num, false),    // numbers/constants (base09)
+        ("#8fa1b3", &pal.code, false),   // functions/types (base0D)
+        ("#bf616a", &pal.err, false),    // errors/deletions (base08)
+        ("#ebcb8b", &pal.num, false),    // yellow constants (base0A)
+        ("#96b5b4", &pal.code, false),   // cyan operators/types (base0C)
+        ("#4f5b66", &pal.dim, true),     // secondary comment gray (base02)
+        ("#c0c5ce", &pal.text, false),   // plain foreground (base05)
+        ("#a7adba", &pal.text, false),   // secondary foreground (base04)
+        ("#ab7967", &pal.num, false),    // brown constants (base0F)
     ];
     let mapped = pairs
         .iter()
@@ -176,7 +176,9 @@ fn remap(r: u8, g: u8, b: u8) -> ((u8, u8, u8), bool) {
         let mut best_d = i64::MAX;
         for entry in map.iter() {
             let (fr, fg, fb) = entry.0;
-            let d = (r as i64 - fr as i64).pow(2) + (g as i64 - fg as i64).pow(2) + (b as i64 - fb as i64).pow(2);
+            let d = (r as i64 - fr as i64).pow(2)
+                + (g as i64 - fg as i64).pow(2)
+                + (b as i64 - fb as i64).pow(2);
             if d < best_d {
                 best_d = d;
                 best = Some(entry);

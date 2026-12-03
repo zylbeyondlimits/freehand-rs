@@ -5,14 +5,7 @@ use super::palette::{self, Palette};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-pub const MARK: [&str; 6] = [
-    "   ⢰⠋⢳",
-    "   ⢸ ⡼",
-    "   ⣼⠞⠁",
-    "⣠⠴⠚⣇⣠⠤⠖⠒⠂",
-    " ⡴⢋⡇",
-    " ⢧⡼",
-];
+pub const MARK: [&str; 6] = ["   ⢰⠋⢳", "   ⢸ ⡼", "   ⣼⠞⠁", "⣠⠴⠚⣇⣠⠤⠖⠒⠂", " ⡴⢋⡇", " ⢧⡼"];
 // how far along the stroke each cell is: 0 the left tip, z the right one
 pub const ALONG: [&str; 6] = ["   eca", "   g 7", "   i55", "123wwxyzz", " tvv", " ro"];
 pub const WIDTH: usize = 13;
@@ -56,7 +49,12 @@ fn palette_color(hex: &str) -> ratatui::style::Color {
 
 /// The welcome, one Line per terminal row: the mark beside the name, the slogan and `lines`.
 /// Without enough width the same text stands alone, un-drawn.
-pub fn banner(p: &Palette, version: &str, lines: Vec<Vec<Span<'static>>>, width: u16) -> Vec<Line<'static>> {
+pub fn banner(
+    p: &Palette,
+    version: &str,
+    lines: Vec<Vec<Span<'static>>>,
+    width: u16,
+) -> Vec<Line<'static>> {
     let drawn = width as usize >= WIDTH + 24;
     let dim = Style::default().fg(p.color("dim"));
     let mut head = vec![
@@ -66,7 +64,9 @@ pub fn banner(p: &Palette, version: &str, lines: Vec<Vec<Span<'static>>>, width:
     head.truncate(2);
     let slogan = vec![Span::styled(
         SLOGAN,
-        Style::default().fg(p.color("dim")).add_modifier(Modifier::ITALIC),
+        Style::default()
+            .fg(p.color("dim"))
+            .add_modifier(Modifier::ITALIC),
     )];
     let mut beside: Vec<Vec<Span<'static>>> = vec![vec![], head, slogan, vec![]];
     beside.extend(lines);

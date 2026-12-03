@@ -219,8 +219,6 @@ struct ActivePicker {
     action: PickerAction,
 }
 
-
-
 /// Echo the user's message into the scrollback with Freehand's band highlight and ❯ marker.
 fn push_user_echo(scroll: &mut Scrollback, text: &str, pal: &super::palette::Palette) {
     use ratatui::style::Style;
@@ -488,7 +486,10 @@ fn render_picker(f: &mut ratatui::Frame<'_>, active: &ActivePicker, pal: &super:
     let mut lines = vec![
         Line::from(vec![
             Span::styled(" ", Style::default()),
-            Span::styled(picker.title.clone(), Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                picker.title.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
         ]),
         Line::from(Span::styled("─".repeat(width), rule)),
     ];
@@ -509,13 +510,24 @@ fn render_picker(f: &mut ratatui::Frame<'_>, active: &ActivePicker, pal: &super:
         let selected = pos == picker.selected;
         let mark = if selected { " ❯ " } else { "   " };
         let padded = format!("{name:<label_w$}");
-        let mut spans = vec![Span::styled(mark, if selected { accent } else { Style::default() })];
+        let mut spans = vec![Span::styled(
+            mark,
+            if selected { accent } else { Style::default() },
+        )];
         if selected {
             spans.push(Span::styled(
                 padded.clone(),
-                Style::default().fg(pal.color("accent")).add_modifier(Modifier::BOLD).bg(pal.color("band")),
+                Style::default()
+                    .fg(pal.color("accent"))
+                    .add_modifier(Modifier::BOLD)
+                    .bg(pal.color("band")),
             ));
-            spans.push(Span::styled(desc.clone(), Style::default().fg(pal.color("accent")).bg(pal.color("band"))));
+            spans.push(Span::styled(
+                desc.clone(),
+                Style::default()
+                    .fg(pal.color("accent"))
+                    .bg(pal.color("band")),
+            ));
             let used = 3 + label_w + desc.chars().count();
             if width > used {
                 spans.push(Span::styled(" ".repeat(width - used), band));
@@ -531,7 +543,11 @@ fn render_picker(f: &mut ratatui::Frame<'_>, active: &ActivePicker, pal: &super:
     }
     lines.push(Line::from(Span::styled("─".repeat(width), rule)));
     lines.push(Line::from(Span::styled(
-        format!(" {} of {} · ↑↓ move · enter select · esc cancel · type to filter", picker.selected + 1, rows.len()),
+        format!(
+            " {} of {} · ↑↓ move · enter select · esc cancel · type to filter",
+            picker.selected + 1,
+            rows.len()
+        ),
         dim,
     )));
     f.render_widget(Paragraph::new(lines), popup);
@@ -733,7 +749,11 @@ async fn run_turn(
                     } else {
                         0
                     };
-                    let sign = if pct >= 0 { format!("-{pct}%") } else { format!("+{}%", -pct) };
+                    let sign = if pct >= 0 {
+                        format!("-{pct}%")
+                    } else {
+                        format!("+{}%", -pct)
+                    };
                     let _ = tx_events.send(AgentMsg::EditNote(format!(
                         "The model edited its own context · {before} → {after} ({sign})"
                     )));
@@ -858,7 +878,6 @@ fn open_editor_text(path: &Path, initial: &str) -> Result<String> {
     Ok(std::fs::read_to_string(path).unwrap_or_default())
 }
 
-
 /// Truncate a single line to at most `width` terminal cells.
 pub fn layout_fit(text: &str, width: usize) -> String {
     let mut out = String::new();
@@ -883,14 +902,21 @@ fn inline_menu(text: &str, files: &[PathBuf], max: usize) -> Vec<(String, String
         let q = q.to_ascii_lowercase();
         return crate::commands::MENU
             .iter()
-            .filter(|(n, d)| q.is_empty() || n.to_ascii_lowercase().contains(&q) || d.to_ascii_lowercase().contains(&q))
+            .filter(|(n, d)| {
+                q.is_empty()
+                    || n.to_ascii_lowercase().contains(&q)
+                    || d.to_ascii_lowercase().contains(&q)
+            })
             .take(max * 2)
             .map(|(n, d)| (format!("/{n}"), d.to_string()))
             .collect();
     }
     if let Some(at) = text.rfind('@') {
         let q = &text[at + 1..];
-        if q.contains(' ') || q.contains('\n') || (at > 0 && !text[..at].ends_with(|c: char| c.is_whitespace())) {
+        if q.contains(' ')
+            || q.contains('\n')
+            || (at > 0 && !text[..at].ends_with(|c: char| c.is_whitespace()))
+        {
             // only a standalone @token at the end is a mention query — but typing at start counts too
             if at > 0 {
                 return Vec::new();
@@ -913,12 +939,24 @@ fn inline_menu(text: &str, files: &[PathBuf], max: usize) -> Vec<(String, String
 /// The shortcut cheatsheet in as many columns as fit, matching tui.py's `?` overlay.
 fn layout_help(width: u16) -> Vec<Line<'static>> {
     const SHORTCUTS: [(&str, &str); 18] = [
-        ("/", "commands"), ("@", "mention a file"), ("!", "shell command"),
-        ("enter", "send"), ("alt+enter", "new line"), ("↑ ↓", "history"),
-        ("ctrl+r", "search history"), ("ctrl+g", "edit in $EDITOR"), ("alt+p", "switch model"),
-        ("esc", "stop the model"), ("esc esc", "rewind, or clear"), ("ctrl+o", "command output"),
-        ("ctrl+v", "paste an image"), ("pgup pgdn", "scroll"), ("ctrl+f", "search"),
-        ("alt+↑ ↓", "your messages"), ("ctrl+l", "redraw"), ("ctrl+d", "quit"),
+        ("/", "commands"),
+        ("@", "mention a file"),
+        ("!", "shell command"),
+        ("enter", "send"),
+        ("alt+enter", "new line"),
+        ("↑ ↓", "history"),
+        ("ctrl+r", "search history"),
+        ("ctrl+g", "edit in $EDITOR"),
+        ("alt+p", "switch model"),
+        ("esc", "stop the model"),
+        ("esc esc", "rewind, or clear"),
+        ("ctrl+o", "command output"),
+        ("ctrl+v", "paste an image"),
+        ("pgup pgdn", "scroll"),
+        ("ctrl+f", "search"),
+        ("alt+↑ ↓", "your messages"),
+        ("ctrl+l", "redraw"),
+        ("ctrl+d", "quit"),
     ];
     let key_w = SHORTCUTS.iter().map(|(k, _)| k.len()).max().unwrap_or(0) + 1;
     let what_w = SHORTCUTS.iter().map(|(_, w)| w.len()).max().unwrap_or(0) + 1;
@@ -932,7 +970,10 @@ fn layout_help(width: u16) -> Vec<Line<'static>> {
             let i = c * rows + r;
             if i < SHORTCUTS.len() {
                 let (key, what) = SHORTCUTS[i];
-                spans.push(Span::styled(format!("  {key:<key_w$}"), ratatui::style::Style::default().fg(ratatui::style::Color::Cyan)));
+                spans.push(Span::styled(
+                    format!("  {key:<key_w$}"),
+                    ratatui::style::Style::default().fg(ratatui::style::Color::Cyan),
+                ));
                 spans.push(Span::styled(format!("{what:<what_w$}"), dim));
             }
         }
@@ -1007,7 +1048,10 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     {
         let cfg = crate::session::load_config(root).unwrap_or_else(|_| json!({}));
         let model = cfg.get("model").and_then(Value::as_str).unwrap_or("");
-        let effort = cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("");
+        let effort = cfg
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let provider = cfg.get("provider").and_then(Value::as_str).unwrap_or("");
         let mut about = format!("{model} · {effort}");
         if provider != "openai-responses" && !provider.is_empty() {
@@ -1128,7 +1172,11 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             let accent = Style::default().fg(pal.color("accent"));
             let width = f.area().width;
             let shell_mode = input.text.starts_with('!');
-            let rule_color = if shell_mode { Style::default().fg(pal.color("shell")) } else { rule_style };
+            let rule_color = if shell_mode {
+                Style::default().fg(pal.color("shell"))
+            } else {
+                rule_style
+            };
 
             // ---- input rows: wrap the text (and embedded newlines) to the inner width, 1..=8 rows
             let inner_w = (width as usize).saturating_sub(2).max(1);
@@ -1169,7 +1217,11 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             // ---- inline suggestion menu state (typing / or @query on an empty prefix)
             let menu_rows = inline_menu(&input.text, &files, 8);
             let menu_visible = menu_open && !menu_rows.is_empty() && active_picker.is_none();
-            let menu_height = if menu_visible { menu_rows.len().min(8) as u16 + u16::from(menu_rows.len() > 8) } else { 0 };
+            let menu_height = if menu_visible {
+                menu_rows.len().min(8) as u16 + u16::from(menu_rows.len() > 8)
+            } else {
+                0
+            };
             let help_visible = help_open && !menu_visible;
             let help_height = if help_visible { 7 } else { 0 };
 
@@ -1177,7 +1229,11 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             let busy = running;
             let expanded = tail_view.is_some();
             let tail_cap = if expanded { 12 } else { 4 };
-            let tail_lines: Vec<String> = if busy || expanded { live_tail_lines(&latest_tool, tail_cap) } else { Vec::new() };
+            let tail_lines: Vec<String> = if busy || expanded {
+                live_tail_lines(&latest_tool, tail_cap)
+            } else {
+                Vec::new()
+            };
             let queued_count = steer_inbox.lock().map(|q| q.len()).unwrap_or(0);
             let mut activity_height = 0u16;
             if busy {
@@ -1199,7 +1255,13 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                 Constraint::Length(1),
                 Constraint::Length(input_height),
                 Constraint::Length(1),
-                Constraint::Length(if menu_visible { menu_height } else if help_visible { help_height } else { 1 }),
+                Constraint::Length(if menu_visible {
+                    menu_height
+                } else if help_visible {
+                    help_height
+                } else {
+                    1
+                }),
             ];
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
@@ -1211,12 +1273,20 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             let reserved = usize::from(scroll.scroll > 0);
             let height = (chunks[0].height as usize).saturating_sub(reserved);
             let visible = scroll.visible_lines(sw, height);
-            let content_area = ratatui::layout::Rect { height: height as u16, ..chunks[0] };
+            let content_area = ratatui::layout::Rect {
+                height: height as u16,
+                ..chunks[0]
+            };
             let p = Paragraph::new(visible).wrap(Wrap { trim: false });
             f.render_widget(p, content_area);
             if scroll.scroll > 0 {
-                let indicator_area = ratatui::layout::Rect { y: chunks[0].y + height as u16, height: 1, ..chunks[0] };
-                let indicator = Paragraph::new(format!("↑ {} more lines", scroll.scroll)).style(dim);
+                let indicator_area = ratatui::layout::Rect {
+                    y: chunks[0].y + height as u16,
+                    height: 1,
+                    ..chunks[0]
+                };
+                let indicator =
+                    Paragraph::new(format!("↑ {} more lines", scroll.scroll)).style(dim);
                 f.render_widget(indicator, indicator_area);
             }
 
@@ -1229,8 +1299,10 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                 let mut lines: Vec<Line> = Vec::new();
                 if busy {
                     lines.push(Line::from(Span::styled(" ┆", rule_style)));
-                    let pulse = 0.5 + 0.5 * (now * 2.0 * std::f64::consts::PI / super::palette::BREATH).sin();
-                    let dot_color = super::palette::tint(&pal.dim, &pal.accent, 0.35 + 0.65 * pulse, 0.0);
+                    let pulse = 0.5
+                        + 0.5 * (now * 2.0 * std::f64::consts::PI / super::palette::BREATH).sin();
+                    let dot_color =
+                        super::palette::tint(&pal.dim, &pal.accent, 0.35 + 0.65 * pulse, 0.0);
                     let dot_rgb = {
                         let r = u8::from_str_radix(&dot_color[1..3], 16).unwrap_or(0);
                         let g = u8::from_str_radix(&dot_color[3..5], 16).unwrap_or(0);
@@ -1245,10 +1317,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                         "Writing"
                     };
                     let shimmer = super::palette::shimmer(doing.len() + 1, now, pal);
-                    let mut status_spans = vec![Span::styled(
-                        " ● ",
-                        Style::default().fg(dot_rgb),
-                    )];
+                    let mut status_spans = vec![Span::styled(" ● ", Style::default().fg(dot_rgb))];
                     for (i, ch) in format!("{doing}…").chars().enumerate() {
                         let hex = &shimmer[i.min(shimmer.len() - 1)];
                         let r = u8::from_str_radix(&hex[1..3], 16).unwrap_or(0);
@@ -1265,35 +1334,64 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                     }
                     let tokens = stream_chars / 4;
                     if tokens > 0 {
-                        parts.push(format!("↓ {} tokens", super::palette::kfmt(tokens as u64).to_lowercase()));
+                        parts.push(format!(
+                            "↓ {} tokens",
+                            super::palette::kfmt(tokens as u64).to_lowercase()
+                        ));
                     }
                     parts.push("esc to interrupt".to_string());
                     status_spans.push(Span::styled(format!("  {}", parts.join(" · ")), dim));
                     lines.push(Line::from(status_spans));
                     if let Some((_, ref command)) = latest_tool {
                         let first = command.lines().next().unwrap_or("");
-                        let clock = latest_tool_t0.map(|t| format!(" · {}", super::palette::duration(t.elapsed().as_secs_f64()))).unwrap_or_default();
+                        let clock = latest_tool_t0
+                            .map(|t| {
+                                format!(
+                                    " · {}",
+                                    super::palette::duration(t.elapsed().as_secs_f64())
+                                )
+                            })
+                            .unwrap_or_default();
                         lines.push(Line::from(vec![
                             Span::styled("│  ", rule_style),
                             Span::styled("$ ", Style::default().fg(pal.color("shell"))),
-                            Span::raw(layout_fit(first, (width as usize).saturating_sub(8 + clock.len()).max(12))),
+                            Span::raw(layout_fit(
+                                first,
+                                (width as usize).saturating_sub(8 + clock.len()).max(12),
+                            )),
                             Span::styled(clock, dim),
                         ]));
                         for line in &tail_lines {
                             lines.push(Line::from(vec![
                                 Span::styled("│    ", rule_style),
-                                Span::styled(layout_fit(line, (width as usize).saturating_sub(8).max(12)), dim),
+                                Span::styled(
+                                    layout_fit(line, (width as usize).saturating_sub(8).max(12)),
+                                    dim,
+                                ),
                             ]));
                         }
                     }
                     if let Ok(q) = steer_inbox.lock() {
                         for (n, (text, _)) in q.iter().take(3).enumerate() {
                             let firstline = text.lines().next().unwrap_or("");
-                            let note = if n + 1 == q.len().min(3) { " · at the next step · ↑ takes it back" } else { " · at the next step" };
+                            let note = if n + 1 == q.len().min(3) {
+                                " · at the next step · ↑ takes it back"
+                            } else {
+                                " · at the next step"
+                            };
                             lines.push(Line::from(vec![
                                 Span::styled("│  ", rule_style),
                                 Span::styled("↳ ", accent),
-                                Span::styled(format!("{}{note}", layout_fit(firstline, (width as usize).saturating_sub(8 + note.len()).max(12))), dim),
+                                Span::styled(
+                                    format!(
+                                        "{}{note}",
+                                        layout_fit(
+                                            firstline,
+                                            (width as usize).saturating_sub(8 + note.len()).max(12)
+                                        )
+                                    ),
+                                    dim,
+                                ),
                             ]));
                         }
                     }
@@ -1304,12 +1402,18 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                         lines.push(Line::from(vec![
                             Span::styled("│  ", rule_style),
                             Span::styled("$ ", Style::default().fg(pal.color("shell"))),
-                            Span::raw(layout_fit(first, (width as usize).saturating_sub(8).max(12))),
+                            Span::raw(layout_fit(
+                                first,
+                                (width as usize).saturating_sub(8).max(12),
+                            )),
                         ]));
                         for line in &tail_lines {
                             lines.push(Line::from(vec![
                                 Span::styled("│    ", rule_style),
-                                Span::styled(layout_fit(line, (width as usize).saturating_sub(8).max(12)), dim),
+                                Span::styled(
+                                    layout_fit(line, (width as usize).saturating_sub(8).max(12)),
+                                    dim,
+                                ),
                             ]));
                         }
                     }
@@ -1317,7 +1421,12 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                 if let Some((ref note, _)) = edit_flash {
                     lines.push(Line::from(vec![
                         Span::styled(" ◆ ", Style::default().fg(pal.color("text"))),
-                        Span::styled(note.clone(), Style::default().fg(pal.color("text")).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            note.clone(),
+                            Style::default()
+                                .fg(pal.color("text"))
+                                .add_modifier(Modifier::BOLD),
+                        ),
                     ]));
                 }
                 let area = chunks[1];
@@ -1329,9 +1438,19 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             let top_rule = Paragraph::new("─".repeat(width as usize)).style(rule_color);
             f.render_widget(top_rule, chunks[2]);
             let prompt = if input.text.starts_with("!!") {
-                ("!! ", Style::default().fg(pal.color("shell")).add_modifier(Modifier::BOLD))
+                (
+                    "!! ",
+                    Style::default()
+                        .fg(pal.color("shell"))
+                        .add_modifier(Modifier::BOLD),
+                )
             } else if input.text.starts_with('!') {
-                ("! ", Style::default().fg(pal.color("shell")).add_modifier(Modifier::BOLD))
+                (
+                    "! ",
+                    Style::default()
+                        .fg(pal.color("shell"))
+                        .add_modifier(Modifier::BOLD),
+                )
             } else {
                 ("❯ ", dim)
             };
@@ -1359,23 +1478,43 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             if menu_visible {
                 let mut lines: Vec<Line> = Vec::new();
                 let sel = menu_index.min(menu_rows.len().saturating_sub(1));
-                let label_w = menu_rows.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0).min(36) + 3;
+                let label_w = menu_rows
+                    .iter()
+                    .map(|(l, _)| l.chars().count())
+                    .max()
+                    .unwrap_or(0)
+                    .min(36)
+                    + 3;
                 for (i, (label, desc)) in menu_rows.iter().take(8).enumerate() {
                     let selected = i == sel;
                     let mark = if selected { " ❯ " } else { "   " };
-                    let mut spans = vec![Span::styled(mark, if selected { accent } else { Style::default() })];
+                    let mut spans = vec![Span::styled(
+                        mark,
+                        if selected { accent } else { Style::default() },
+                    )];
                     let label_style = if selected {
-                        Style::default().fg(pal.color("accent")).add_modifier(Modifier::BOLD).bg(pal.color("band"))
+                        Style::default()
+                            .fg(pal.color("accent"))
+                            .add_modifier(Modifier::BOLD)
+                            .bg(pal.color("band"))
                     } else {
                         Style::default()
                     };
                     let padded = format!("{label:<width$}", width = label_w);
                     spans.push(Span::styled(padded, label_style));
                     if selected {
-                        spans.push(Span::styled(desc.clone(), Style::default().fg(pal.color("accent")).bg(pal.color("band"))));
+                        spans.push(Span::styled(
+                            desc.clone(),
+                            Style::default()
+                                .fg(pal.color("accent"))
+                                .bg(pal.color("band")),
+                        ));
                         let used = label_w + 3 + desc.chars().count();
                         if (width as usize) > used {
-                            spans.push(Span::styled(" ".repeat(width as usize - used), Style::default().bg(pal.color("band"))));
+                            spans.push(Span::styled(
+                                " ".repeat(width as usize - used),
+                                Style::default().bg(pal.color("band")),
+                            ));
                         }
                     } else {
                         spans.push(Span::styled(desc.clone(), dim));
@@ -1383,7 +1522,10 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                     lines.push(Line::from(spans));
                 }
                 if menu_rows.len() > 8 {
-                    lines.push(Line::from(Span::styled(format!("   {} of {} · ↑↓ for more", sel + 1, menu_rows.len()), dim)));
+                    lines.push(Line::from(Span::styled(
+                        format!("   {} of {} · ↑↓ for more", sel + 1, menu_rows.len()),
+                        dim,
+                    )));
                 }
                 f.render_widget(Paragraph::new(lines), chunks[5]);
             } else if help_visible {
@@ -1392,12 +1534,27 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             } else {
                 // exact footer: model + hint left, context bar + cost right
                 let cfg = crate::session::load_config(&current_root).unwrap_or_else(|_| json!({}));
-                let model = cfg.get("model").and_then(Value::as_str).unwrap_or("").to_string();
-                let effort = cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("");
-                let meta = crate::fs_util::read_json(&current_root.join(".state/meta.json")).ok().flatten().unwrap_or_else(|| json!({}));
+                let model = cfg
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let effort = cfg
+                    .get("reasoning_effort")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let meta = crate::fs_util::read_json(&current_root.join(".state/meta.json"))
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| json!({}));
                 let cost = meta.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
-                let last_ctx = meta.get("last_context_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let window = cfg.get("context_window").and_then(Value::as_u64)
+                let last_ctx = meta
+                    .get("last_context_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let window = cfg
+                    .get("context_window")
+                    .and_then(Value::as_u64)
                     .or_else(|| crate::config::context_window(&model));
                 let level = match (window, last_ctx) {
                     (Some(w), used) if w > 0 && used > 0 => Some((used as f64 / w as f64).min(1.0)),
@@ -1418,16 +1575,28 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                 } else {
                     vec![Span::styled("? for shortcuts", dim)]
                 };
-                let mut left = vec![Span::styled(format!("  {model} · {effort}"), dim), Span::raw("   ")];
+                let mut left = vec![
+                    Span::styled(format!("  {model} · {effort}"), dim),
+                    Span::raw("   "),
+                ];
                 left.extend(hint);
-                let left_w: usize = left.iter().map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref())).sum();
+                let left_w: usize = left
+                    .iter()
+                    .map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref()))
+                    .sum();
                 // right side: "context " + bar + pct + cost
-                let cost_s = if cost >= 0.01 { format!("${cost:.2}") } else { String::new() };
+                let cost_s = if cost >= 0.01 {
+                    format!("${cost:.2}")
+                } else {
+                    String::new()
+                };
                 let mut bar_n = super::palette::bar_width(width);
                 let label = "context ";
                 let fixed = label.len() + 5 + cost_s.len() + 2;
                 if left_w + fixed + bar_n + 2 > width as usize {
-                    bar_n = (width as usize).saturating_sub(left_w + fixed + 2).min(bar_n);
+                    bar_n = (width as usize)
+                        .saturating_sub(left_w + fixed + 2)
+                        .min(bar_n);
                 }
                 let mut right: Vec<Span> = Vec::new();
                 if let Some(lv) = level {
@@ -1437,18 +1606,30 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             let r = u8::from_str_radix(&cell.fg[1..3], 16).unwrap_or(0);
                             let g = u8::from_str_radix(&cell.fg[3..5], 16).unwrap_or(0);
                             let b = u8::from_str_radix(&cell.fg[5..7], 16).unwrap_or(0);
-                            right.push(Span::styled(cell.ch.to_string(), Style::default().fg(ratatui::style::Color::Rgb(r, g, b))));
+                            right.push(Span::styled(
+                                cell.ch.to_string(),
+                                Style::default().fg(ratatui::style::Color::Rgb(r, g, b)),
+                            ));
                         }
-                        right.push(Span::styled(format!(" {:>3}%", (lv * 100.0).round() as u64), dim));
+                        right.push(Span::styled(
+                            format!(" {:>3}%", (lv * 100.0).round() as u64),
+                            dim,
+                        ));
                     } else {
-                        right.push(Span::styled(format!("{}% context", (lv * 100.0).round() as u64), dim));
+                        right.push(Span::styled(
+                            format!("{}% context", (lv * 100.0).round() as u64),
+                            dim,
+                        ));
                     }
                 }
                 if !cost_s.is_empty() {
                     right.push(Span::styled(format!("   {cost_s}"), dim));
                 }
                 right.push(Span::raw("  "));
-                let right_w: usize = right.iter().map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref())).sum();
+                let right_w: usize = right
+                    .iter()
+                    .map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref()))
+                    .sum();
                 let gap = (width as usize).saturating_sub(left_w + right_w);
                 let mut footer = left;
                 footer.push(Span::raw(" ".repeat(gap)));

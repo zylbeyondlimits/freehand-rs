@@ -66,8 +66,14 @@ impl Palette {
     }
     pub fn spectrum(&self) -> [&str; 8] {
         [
-            &self.stops[0], &self.stops[1], &self.stops[2], &self.stops[3], &self.stops[4],
-            &self.stops[5], &self.stops[6], &self.stops[7],
+            &self.stops[0],
+            &self.stops[1],
+            &self.stops[2],
+            &self.stops[3],
+            &self.stops[4],
+            &self.stops[5],
+            &self.stops[6],
+            &self.stops[7],
         ]
     }
     pub fn is_dark(&self) -> bool {
@@ -75,7 +81,11 @@ impl Palette {
     }
     /// What a flash of light heads for: white on a dark terminal, the text colour on a light one.
     pub fn hot(&self) -> &str {
-        if self.is_dark() { "#ffffff" } else { &self.text }
+        if self.is_dark() {
+            "#ffffff"
+        } else {
+            &self.text
+        }
     }
 }
 
@@ -83,30 +93,79 @@ fn build(kind: Kind) -> Palette {
     let (roles, stops): ([(&str, &str); 16], [&str; 8]) = match kind {
         Kind::Dark => (
             [
-                ("accent", "#A48BFF"), ("text", "#F5F5F2"), ("dim", "#9C9CA1"), ("rule", "#55555C"),
-                ("ok", "#5CC98B"), ("err", "#FF6B6B"), ("warn", "#F2B84B"), ("code", "#8FB6FF"),
-                ("shell", "#FF4D8D"), ("str", "#9AD9AE"), ("num", "#EDC27A"), ("add_bg", "#14361F"),
-                ("del_bg", "#451A20"), ("add", "#7EE2A8"), ("del", "#FFA8B4"), ("band", "#26262B"),
+                ("accent", "#A48BFF"),
+                ("text", "#F5F5F2"),
+                ("dim", "#9C9CA1"),
+                ("rule", "#55555C"),
+                ("ok", "#5CC98B"),
+                ("err", "#FF6B6B"),
+                ("warn", "#F2B84B"),
+                ("code", "#8FB6FF"),
+                ("shell", "#FF4D8D"),
+                ("str", "#9AD9AE"),
+                ("num", "#EDC27A"),
+                ("add_bg", "#14361F"),
+                ("del_bg", "#451A20"),
+                ("add", "#7EE2A8"),
+                ("del", "#FFA8B4"),
+                ("band", "#26262B"),
             ],
-            ["#FFC42E", "#FF8A2A", "#FF4A4A", "#FF4D8D", "#D43DD0", "#7A4DFF", "#3A78FF", "#22C3F3"],
+            [
+                "#FFC42E", "#FF8A2A", "#FF4A4A", "#FF4D8D", "#D43DD0", "#7A4DFF", "#3A78FF",
+                "#22C3F3",
+            ],
         ),
         Kind::Light => (
             [
-                ("accent", "#6B3FF2"), ("text", "#0B0B0C"), ("dim", "#66666B"), ("rule", "#B4B4AE"),
-                ("ok", "#1A7F37"), ("err", "#CF222E"), ("warn", "#8F5F00"), ("code", "#2A5FD1"),
-                ("shell", "#D92A5E"), ("str", "#22723F"), ("num", "#8A5300"), ("add_bg", "#DCF3E0"),
-                ("del_bg", "#FBE2E0"), ("add", "#1A7F37"), ("del", "#CF222E"), ("band", "#E9E9E4"),
+                ("accent", "#6B3FF2"),
+                ("text", "#0B0B0C"),
+                ("dim", "#66666B"),
+                ("rule", "#B4B4AE"),
+                ("ok", "#1A7F37"),
+                ("err", "#CF222E"),
+                ("warn", "#8F5F00"),
+                ("code", "#2A5FD1"),
+                ("shell", "#D92A5E"),
+                ("str", "#22723F"),
+                ("num", "#8A5300"),
+                ("add_bg", "#DCF3E0"),
+                ("del_bg", "#FBE2E0"),
+                ("add", "#1A7F37"),
+                ("del", "#CF222E"),
+                ("band", "#E9E9E4"),
             ],
-            ["#D49400", "#E86A0C", "#EC3B3B", "#EC3A7C", "#C232BE", "#6B3FF2", "#2F6BF0", "#0FA3D6"],
+            [
+                "#D49400", "#E86A0C", "#EC3B3B", "#EC3A7C", "#C232BE", "#6B3FF2", "#2F6BF0",
+                "#0FA3D6",
+            ],
         ),
     };
-    let get = |name: &str| roles.iter().find(|(n, _)| *n == name).unwrap().1.to_string();
+    let get = |name: &str| {
+        roles
+            .iter()
+            .find(|(n, _)| *n == name)
+            .unwrap()
+            .1
+            .to_string()
+    };
     Palette {
         kind,
-        accent: get("accent"), text: get("text"), dim: get("dim"), rule: get("rule"),
-        ok: get("ok"), err: get("err"), warn: get("warn"), code: get("code"),
-        shell: get("shell"), str_: get("str"), num: get("num"), add_bg: get("add_bg"),
-        del_bg: get("del_bg"), add: get("add"), del: get("del"), band: get("band"),
+        accent: get("accent"),
+        text: get("text"),
+        dim: get("dim"),
+        rule: get("rule"),
+        ok: get("ok"),
+        err: get("err"),
+        warn: get("warn"),
+        code: get("code"),
+        shell: get("shell"),
+        str_: get("str"),
+        num: get("num"),
+        add_bg: get("add_bg"),
+        del_bg: get("del_bg"),
+        add: get("add"),
+        del: get("del"),
+        band: get("band"),
         stops: stops.map(str::to_string),
     }
 }
@@ -137,9 +196,19 @@ pub fn blend(a: &str, b: &str, t: f64) -> String {
 }
 
 fn oklch(c: &str) -> (f64, f64, f64) {
-    let lin = |v: f64| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let lin = |v: f64| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
     let (r8, g8, b8) = rgb(c);
-    let (r, g, b) = (lin(r8 as f64 / 255.0), lin(g8 as f64 / 255.0), lin(b8 as f64 / 255.0));
+    let (r, g, b) = (
+        lin(r8 as f64 / 255.0),
+        lin(g8 as f64 / 255.0),
+        lin(b8 as f64 / 255.0),
+    );
     let cbrt = |x: f64| x.cbrt();
     let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
     let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
@@ -161,14 +230,31 @@ fn hex_oklch(l: f64, c: f64, h: f64) -> Option<String> {
         -1.2684380046 * lp + 2.6097574011 * mp - 0.3413193965 * sp,
         -0.0041960863 * lp - 0.7034186147 * mp + 1.7076147010 * sp,
     );
-    if rgbv.0 < -1e-4 || rgbv.0 > 1.0 + 1e-4 || rgbv.1 < -1e-4 || rgbv.1 > 1.0 + 1e-4 || rgbv.2 < -1e-4 || rgbv.2 > 1.0 + 1e-4 {
+    if rgbv.0 < -1e-4
+        || rgbv.0 > 1.0 + 1e-4
+        || rgbv.1 < -1e-4
+        || rgbv.1 > 1.0 + 1e-4
+        || rgbv.2 < -1e-4
+        || rgbv.2 > 1.0 + 1e-4
+    {
         return None;
     }
     let enc = |v: f64| {
         let v = v.clamp(0.0, 1.0);
-        (255.0 * (if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.max(0.0).powf(1.0 / 2.4) - 0.055 })).round() as u8
+        (255.0
+            * (if v <= 0.0031308 {
+                12.92 * v
+            } else {
+                1.055 * v.max(0.0).powf(1.0 / 2.4) - 0.055
+            }))
+        .round() as u8
     };
-    Some(format!("#{:02x}{:02x}{:02x}", enc(rgbv.0), enc(rgbv.1), enc(rgbv.2)))
+    Some(format!(
+        "#{:02x}{:02x}{:02x}",
+        enc(rgbv.0),
+        enc(rgbv.1),
+        enc(rgbv.2)
+    ))
 }
 
 /// From grey (lightness only) toward colour along its own hue: the breathing working dot.
@@ -245,9 +331,17 @@ pub fn bar(pct: f64, n: usize, p: &Palette) -> Vec<BarCell> {
     (0..n)
         .map(|k| {
             if (k as i64) <= last {
-                BarCell { ch: '━', fg: p.accent.to_lowercase(), bg: None }
+                BarCell {
+                    ch: '━',
+                    fg: p.accent.to_lowercase(),
+                    bg: None,
+                }
             } else {
-                BarCell { ch: '━', fg: p.rule.clone(), bg: None }
+                BarCell {
+                    ch: '━',
+                    fg: p.rule.clone(),
+                    bg: None,
+                }
             }
         })
         .collect()

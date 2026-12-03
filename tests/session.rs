@@ -100,3 +100,21 @@ async fn auto_title_uses_one_toolless_bounded_call_and_preserves_manual_title() 
     );
     assert!(freehand::session::auto_title(&root).await.is_none());
 }
+
+#[test]
+fn fork_preserves_recovery_state_without_copying_the_live_lock() {
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("FREEHAND_HOME", home.path().join(".freehand"));
+    }
+    let cwd = tempfile::tempdir().unwrap();
+    let root = freehand::session::create(cwd.path(), "fork me", false, &json!({})).unwrap();
+    std::fs::write(root.join(".state/custom-state"), "state").unwrap();
+    let fork = freehand::session::fork(&root).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(fork.join(".state/custom-state")).unwrap(),
+        "state"
+    );
+    assert!(!fork.join(".state/session.lock").exists());
+    assert!(fork.join(".state/transcript.last_good.json").exists());
+}

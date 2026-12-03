@@ -374,6 +374,9 @@ pub fn find(query: Option<&str>, cwd: &Path) -> Result<PathBuf> {
 }
 
 pub fn fork(root: &Path) -> Result<PathBuf> {
+    // A live session may be forked, but the copy is taken under its lock so transcript, message, image and state
+    // files are one consistent point in time.
+    let _source_guard = FileLock::lock(&root.join(".state/session.lock"))?;
     let id = new_id();
     let dest = session_root(&id);
     fs::create_dir_all(&dest)?;
@@ -397,6 +400,18 @@ pub fn fork(root: &Path) -> Result<PathBuf> {
         fs_util::atomic_write_json(&dest.join("session.json"), &info)?;
     }
     fs::create_dir_all(dest.join(".state"))?;
+    if let Ok(rd) = fs::read_dir(root.join(".state")) {
+        for e in rd.flatten() {
+            let name = e.file_name();
+            if name == "session.lock" {
+                continue;
+            }
+            let src = e.path();
+            if src.is_file() {
+                let _ = fs::copy(&src, dest.join(".state").join(&name));
+            }
+        }
+    }
     Ok(dest)
 }
 

@@ -685,14 +685,16 @@ impl Provider for ChatProvider {
                     .send()
                     .await
                     .map_err(|e| ProviderError::Network(e.to_string()))?;
-                if response2.status().is_success() {
+                let status2 = response2.status();
+                let retry_after2 = super::retry_after(response2.headers());
+                if status2.is_success() {
                     return Self::read_success(req, response2).await;
                 }
                 text = response2.text().await.unwrap_or_default();
                 return Err(ProviderError::Http {
-                    status: response2_status_or(status.as_u16(), &text),
+                    status: status2.as_u16(),
                     body: text,
-                    retry_after,
+                    retry_after: retry_after2,
                 });
             }
             return Err(ProviderError::Http {
@@ -703,10 +705,6 @@ impl Provider for ChatProvider {
         }
         Self::read_success(req, response).await
     }
-}
-
-fn response2_status_or(_fallback: u16, _body: &str) -> u16 {
-    400
 }
 
 impl ChatProvider {

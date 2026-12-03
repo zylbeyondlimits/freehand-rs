@@ -75,6 +75,38 @@ fn run_freehand_pty_seeded(
     (status, String::from_utf8_lossy(&output).to_string())
 }
 
+
+/// Strip CSI/OSC escape sequences so rendered text can be asserted contiguously.
+fn strip_ansi(text: &str) -> String {
+    let mut stripped = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c2 in chars.by_ref() {
+                    if c2.is_ascii_alphabetic() || c2 == '~' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if chars.peek() == Some(&']') {
+                chars.next();
+                for c2 in chars.by_ref() {
+                    if c2 == '\u{7}' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            continue;
+        }
+        stripped.push(c);
+    }
+    stripped
+}
+
 #[test]
 fn interactive_tui_restores_terminal_on_ctrl_d() {
     let (status, text) = run_freehand_pty(&[(800, b"\x04")]);
@@ -124,18 +156,61 @@ fn interactive_tui_accepts_slash_command_and_exits_cleanly() {
 }
 
 #[test]
-fn command_picker_filters_bracketed_paste_without_submitting() {
+fn inline_slash_menu_filters_bracketed_paste_without_submitting() {
     let paste = b"\x1b[200~theme\x1b[201~";
     let (status, text) =
-        run_freehand_pty(&[(800, b"/\r"), (250, paste), (350, b"\x1b"), (150, b"\x04")]);
+        run_freehand_pty(&[(800, b"/"), (250, paste), (400, b"\x1b"), (200, b"\x03")]);
     assert!(status.success(), "status={status:?}");
+    // inline menu rows render with the ❯ accent mark right below the input rules
     assert!(
-        text.contains("filter:"),
-        "picker filter row missing: {text:?}"
+        text.contains(" ❯ ") || text.contains("\u{276f}"),
+        "inline menu accent mark missing: {text:?}"
     );
     assert!(
         text.contains("ose a color theme"),
-        "bracketed paste did not filter to the theme row: {text:?}"
+        "bracketed paste did not filter inline menu to /theme: {text:?}"
+    );
+    assert!(
+        !text.contains("unknown command"),
+        "the paste must never submit the line: {text:?}"
+    );
+}
+
+#[test]
+fn welcome_banner_and_borderless_layout_render() {
+    let (status, text) = run_freehand_pty(&[(900, b"\x04")]);
+    assert!(status.success(), "status={status:?}");
+    // braille f logo rows + wordmark + slogan (words repaint with cursor positioning
+    // between them, so assert on the escape-stripped text)
+    assert!(text.contains("⢰⠋⢳"), "braille logo missing: {text:?}");
+    let stripped = strip_ansi(&text);
+    let squashed: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(stripped.contains("Freehand"), "wordmark missing");
+    assert!(
+        squashed.contains("Givethemodelafreehand!"),
+        "slogan missing: {stripped:?}"
+    );
+    // borderless layout: hairline rules and the ❯ prompt, no boxy message border
+    assert!(text.contains("─"), "hairline rule missing: {text:?}");
+    assert!(text.contains("❯"), "input prompt missing: {text:?}");
+    assert!(
+        !text.contains("\u{250c}") && !text.contains("\u{2510}"),
+        "old box-drawing input border must be gone: {text:?}"
+    );
+    // footer carries the model name and the context hint
+    assert!(
+        stripped.contains("? for shortcuts"),
+        "footer hint missing: {stripped:?}"
+    );
+}
+
+#[test]
+fn question_mark_toggles_shortcut_cheatsheet() {
+    let (status, text) = run_freehand_pty(&[(800, b"?"), (300, b"\x1b"), (150, b"\x03")]);
+    assert!(status.success(), "status={status:?}");
+    assert!(
+        text.contains("switch model"),
+        "cheatsheet missing: {text:?}"
     );
 }
 
@@ -172,12 +247,13 @@ fn vi_insert_types_hl0x_and_alt_p_opens_model_picker() {
         }
         stripped.push(c);
     }
+    let squashed: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        stripped.contains("hl0$x"),
+        squashed.contains("hl0$x"),
         "vi-insert typed all five keys literally: {stripped:?}"
     );
     assert!(
-        stripped.contains("chooseamodel"),
+        stripped.contains("type to filter"),
         "Alt-P opened the model picker: {stripped:?}"
     );
 }

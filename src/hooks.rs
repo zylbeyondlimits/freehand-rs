@@ -117,7 +117,10 @@ impl HookRunner {
                 }
             };
             command
-                .args(["-lc", &expanded])
+                .args([
+                    "-lc",
+                    &crate::bash::login_command_preserving_path(&expanded),
+                ])
                 .current_dir(&self.workdir)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::from(stdout_copy))

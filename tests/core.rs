@@ -209,3 +209,15 @@ fn completed_edited_turn_becomes_last_good() {
     assert_eq!(good.len(), 2);
     assert!(!t.edited_pending);
 }
+
+#[test]
+fn hooks_capture_large_output_without_deadlock_and_pre_bash_blocks() {
+    let work = tempfile::tempdir().unwrap();
+    let cfg = serde_json::json!({"hooks":{"pre_bash":[{"command":"python3 -c 'import sys; sys.stdout.write(\"x\"*2000000); sys.exit(3)'","timeout_s":5}],"post_bash":["echo ok"]}});
+    let hooks = freehand::hooks::HookRunner::from_config(&cfg, work.path().to_path_buf());
+    let result = hooks.run("pre_bash", serde_json::json!({"command":"true"}), None);
+    assert!(result.blocked);
+    let post = hooks.run("post_bash", serde_json::json!({"command":"true"}), None);
+    assert!(!post.blocked);
+    assert!(post.outputs.iter().any(|o| o.contains("ok")));
+}

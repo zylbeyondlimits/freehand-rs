@@ -478,21 +478,28 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                     Constraint::Length(1),
                 ])
                 .split(f.area());
-            let height = chunks[0].height as usize;
-            let total = scroll.lines.len();
-            let end = total.saturating_sub(scroll.scroll);
-            let start = end.saturating_sub(height);
-            let visible: Vec<Line> = scroll
-                .lines
-                .iter()
-                .skip(start)
-                .take(height)
-                .cloned()
-                .collect();
+            let width = chunks[0].width.saturating_sub(1) as usize;
+            let reserved = usize::from(scroll.scroll > 0);
+            let height = (chunks[0].height as usize).saturating_sub(reserved);
+            let visible = scroll.visible_lines(width, height);
+            let content_area = ratatui::layout::Rect {
+                height: height as u16,
+                ..chunks[0]
+            };
             let p = Paragraph::new(visible)
                 .block(Block::default().borders(Borders::NONE))
                 .wrap(Wrap { trim: false });
-            f.render_widget(p, chunks[0]);
+            f.render_widget(p, content_area);
+            if scroll.scroll > 0 {
+                let indicator_area = ratatui::layout::Rect {
+                    y: chunks[0].y + height as u16,
+                    height: 1,
+                    ..chunks[0]
+                };
+                let indicator = Paragraph::new(format!("↑ {} more lines", scroll.scroll))
+                    .style(ratatui::style::Style::default().fg(theme.muted));
+                f.render_widget(indicator, indicator_area);
+            }
             let inp = Paragraph::new(input.text.as_str())
                 .block(Block::default().borders(Borders::ALL).title("message"));
             f.render_widget(inp, chunks[1]);
@@ -638,7 +645,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 if query.trim().is_empty() {
                                     status = "type a search query, then press Ctrl-F".into();
                                 } else {
-                                    let plain_lines: Vec<String> = scroll.lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect();
+                                    let plain_lines: Vec<String> = scroll.plain_lines(guard.terminal.size()?.width.saturating_sub(2) as usize);
                                     let start = scroll_query.as_ref().map(|(_, p)| *p).unwrap_or(plain_lines.len());
                                     let mut found = None;
                                     for pos in (0..start.min(plain_lines.len())).rev() {
@@ -806,14 +813,14 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             Some(msg) = rx.recv() => {
                 match msg {
                     AgentMsg::Line(line) => {
-                        for l in super::markdown::render_markdown(&line, guard.terminal.size()?.width.saturating_sub(2) as usize) { scroll.push(l); }
+                        scroll.push_markdown(&line);
                     }
                     AgentMsg::Tool { line, path, command } => {
                         if let (Some(path), Some(command)) = (path, command) {
                             latest_tool = Some((path, command));
                         }
                         if show_tools {
-                            for l in super::markdown::render_markdown(&line, guard.terminal.size()?.width.saturating_sub(2) as usize) { scroll.push(l); }
+                            scroll.push_markdown(&line);
                         } else if line.starts_with("\n$ ") {
                             scroll.push(Line::from(format!("$ {} …", line.trim_start_matches("\n$ "))));
                         }
@@ -835,7 +842,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 if crate::config::load_settings().get("notifications").and_then(Value::as_bool).unwrap_or(true) {
                                     notify_macos("Freehand", if reply.trim().is_empty() { "turn completed" } else { reply.lines().next().unwrap_or("turn completed") });
                                 }
-                                if !reply.trim().is_empty() { for l in super::markdown::render_markdown(&reply, guard.terminal.size()?.width.saturating_sub(2) as usize) { scroll.push(l); } }
+                                if !reply.trim().is_empty() { scroll.push_markdown(&reply); }
                             }
                             Err(e) => { status = format!("error: {e}"); scroll.push(Line::from(format!("[error] {e}"))); }
                         }
@@ -918,16 +925,7 @@ async fn handle_command(
             let text = if sub == "transcript" {
                 scroll.copy_text()
             } else {
-                scroll
-                    .lines
-                    .last()
-                    .map(|l| {
-                        l.spans
-                            .iter()
-                            .map(|s| s.content.as_ref())
-                            .collect::<String>()
-                    })
-                    .unwrap_or_default()
+                scroll.last_text()
             };
             let _ = crate::clipboard::copy_text(&text).await;
             *status = "copied".into();

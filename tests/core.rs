@@ -397,3 +397,47 @@ fn export_reads_full_output_files_with_a_hard_size_cap() {
     assert!(messages[0].text.ends_with("final-output-line"));
     assert!(freehand::export::bash_output_capped(&tmp.path().join("missing")).is_err());
 }
+
+#[test]
+fn scrollback_virtualizes_and_caches_wrapping_by_block_and_width() {
+    let mut scroll = freehand::tui::scrollback::Scrollback::new(200);
+    for i in 0..100 {
+        scroll.push_text(format!("block {i} {}", "word ".repeat(40)));
+    }
+    let first = scroll.visible_lines(40, 6);
+    assert!(!first.is_empty());
+    let initial = scroll.render_computations();
+    assert!(
+        initial < 8,
+        "viewport rendered {initial} blocks instead of only visible blocks"
+    );
+    let before = scroll.render_computations();
+    let _ = scroll.visible_lines(40, 6);
+    assert_eq!(
+        scroll.render_computations(),
+        before,
+        "same block+width must be cached"
+    );
+    let _ = scroll.visible_lines(79, 6);
+    let after_resize = scroll.render_computations();
+    assert!(
+        after_resize - before < 8,
+        "resize reflowed {} blocks rather than only visible ones",
+        after_resize - before
+    );
+    assert!(scroll.cache_entries() <= 768);
+}
+
+#[test]
+fn scrollback_is_memory_bounded_and_copy_preserves_indentation() {
+    let mut scroll = freehand::tui::scrollback::Scrollback::new(3);
+    scroll.push_text("  indented first");
+    for i in 0..8 {
+        scroll.push_text(format!("line {i}"));
+    }
+    assert_eq!(scroll.block_count(), 3);
+    assert!(!scroll.copy_text().contains("indented first"));
+    let mut one = freehand::tui::scrollback::Scrollback::new(10);
+    one.push_text("  indented\n\tTabbed");
+    assert_eq!(one.copy_text(), "  indented\n\tTabbed");
+}

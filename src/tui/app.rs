@@ -1002,6 +1002,8 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
         .unwrap_or(false);
     if meta_zero && has_task {
         running = true;
+        turn_t0 = Some(Instant::now());
+        stream_chars = 0;
         status = "working…".into();
         let tx2 = tx.clone();
         let r = current_root.clone();
@@ -1384,6 +1386,39 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             continue;
                         }
                         match (code, modifiers) {
+                            // Inline / and @ suggestion menu: arrows move, Tab/Enter completes, Esc dismisses.
+                            (KeyCode::Up, _) if menu_open && !inline_menu(&input.text, &files, 8).is_empty() && active_picker.is_none() && input.history_pos.is_none() => {
+                                let n = inline_menu(&input.text, &files, 8).len();
+                                if n > 0 { menu_index = (menu_index + n - 1) % n; }
+                            }
+                            (KeyCode::Down, _) if menu_open && !inline_menu(&input.text, &files, 8).is_empty() && active_picker.is_none() && input.history_pos.is_none() => {
+                                let n = inline_menu(&input.text, &files, 8).len();
+                                if n > 0 { menu_index = (menu_index + 1) % n; }
+                            }
+                            (KeyCode::Tab, _) if menu_open && !inline_menu(&input.text, &files, 8).is_empty() && active_picker.is_none() => {
+                                let rows = inline_menu(&input.text, &files, 8);
+                                if let Some((label, _)) = rows.get(menu_index.min(rows.len().saturating_sub(1))) {
+                                    if let Some(q) = input.text.strip_prefix('/') {
+                                        if !q.contains(' ') && input.text.starts_with('/') {
+                                            input.text = format!("{label} ");
+                                            input.cursor = input.text.len();
+                                        }
+                                    } else if let Some(at) = input.text.rfind('@') {
+                                        input.text = format!("{}@{}", &input.text[..at], label);
+                                        input.cursor = input.text.len();
+                                    }
+                                }
+                            }
+                            (KeyCode::Esc, _) if help_open => { help_open = false; }
+                            (KeyCode::Esc, _) if menu_open && !inline_menu(&input.text, &files, 8).is_empty() && active_picker.is_none() && input.mode == super::input::InputMode::Emacs => {
+                                menu_open = false;
+                            }
+                            (KeyCode::Enter, m) if m.contains(KeyModifiers::ALT) => {
+                                input.insert('\n');
+                            }
+                            (KeyCode::Char('?'), _) if input.text.is_empty() && input.mode != super::input::InputMode::ViNormal => {
+                                help_open = !help_open;
+                            }
                             (KeyCode::Char('z'), m) if m.contains(KeyModifiers::CONTROL) => {
                                 if let Err(e) = suspend_and_resume(&mut guard, &mut events) { status = format!("resume failed: {e}"); }
                             }
@@ -1584,7 +1619,12 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                     input.text.replace_range(input.cursor..end, "");
                                 }
                             }
-                            (KeyCode::Char(c), m) if input.mode != super::input::InputMode::ViNormal && input.mode != super::input::InputMode::ViVisualBlock && !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) => input.insert(c),
+                            (KeyCode::Char(c), m) if input.mode != super::input::InputMode::ViNormal && input.mode != super::input::InputMode::ViVisualBlock && !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) => {
+                                input.insert(c);
+                                menu_open = true;
+                                menu_index = 0;
+                                if c != '?' { help_open = false; }
+                            }
                             (KeyCode::Backspace, _) => { input.backspace(); history_query = None; },
                             (KeyCode::Left, _) => {
                                 input.cursor = input.text[..input.cursor].char_indices().next_back().map(|(i, _)| i).unwrap_or(0);
@@ -1671,10 +1711,12 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             Some(msg) = rx.recv() => {
                 match msg {
                     AgentMsg::Text(delta) => {
+                        stream_chars += delta.chars().count();
                         stream_text += &delta;
                         scroll.set_stream(&stream_text.clone(), true);
                     }
                     AgentMsg::Reasoning(delta) => {
+                        stream_chars += delta.chars().count();
                         stream_reasoning += &delta;
                         let show = crate::config::load_settings()
                             .get("show_thinking")
@@ -1691,6 +1733,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                     AgentMsg::Tool { line, path, command } => {
                         if let (Some(path), Some(command)) = (path, command) {
                             latest_tool = Some((path, command));
+                            latest_tool_t0 = Some(Instant::now());
                         }
                         if show_tools {
                             scroll.push_markdown(&line);
@@ -1729,11 +1772,15 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             }
                             Err(e) => { status = format!("error: {e}"); scroll.push(Line::from(format!("[error] {e}"))); }
                         }
+                        latest_tool = None;
+                        latest_tool_t0 = None;
+                        turn_t0 = None;
+                        stream_chars = 0;
                     }
                 }
             }
             // A slow spinner/status tick is the only timer; idle consumes no redraw frames.
-            _ = tokio::time::sleep(Duration::from_millis(250)), if running => {}
+            _ = tokio::time::sleep(Duration::from_millis(66)), if running || edit_flash.is_some() => {}
         }
     }
     // Merge this session's new entries into the shared history file, bounded like the input.

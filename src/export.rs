@@ -80,6 +80,84 @@ pub fn collect(items: &[Value]) -> Vec<Message> {
             }
             _ => {
                 let role = it.get("role").and_then(Value::as_str).unwrap_or("user");
+                let content = it.get("content").cloned().unwrap_or(Value::Null);
+                // Native Anthropic and Chat Completions tool items render the same way as
+                // Responses-native calls instead of vanishing from the export.
+                if role == "assistant"
+                    && let Some(arr) = content.as_array()
+                {
+                    for b in arr {
+                        if b.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            turn += 1;
+                            out.push(Message {
+                                role: "tool".into(),
+                                text: format!(
+                                    "`{}`: {}",
+                                    b.get("name").and_then(Value::as_str).unwrap_or("bash"),
+                                    b.get("input")
+                                        .and_then(|i| i.get("command"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                ),
+                                turn,
+                                images: vec![],
+                            });
+                        }
+                    }
+                }
+                if role == "assistant"
+                    && let Some(calls) = it.get("tool_calls").and_then(Value::as_array)
+                {
+                    for c in calls {
+                        turn += 1;
+                        out.push(Message {
+                            role: "tool".into(),
+                            text: format!(
+                                "`bash`: {}",
+                                c.pointer("/function/arguments")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("{}")
+                            ),
+                            turn,
+                            images: vec![],
+                        });
+                    }
+                }
+                if role == "user"
+                    && let Some(arr) = content.as_array()
+                {
+                    for b in arr {
+                        if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            let embedded = b
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let text = full_output_path(&embedded)
+                                .and_then(|p| bash_output_capped(&p).ok())
+                                .unwrap_or(embedded);
+                            out.push(Message {
+                                role: "tool-result".into(),
+                                text,
+                                turn,
+                                images: vec![],
+                            });
+                        }
+                    }
+                }
+                if role == "tool" {
+                    let embedded = crate::providers::plain(&content);
+                    let text = full_output_path(&embedded)
+                        .and_then(|p| bash_output_capped(&p).ok())
+                        .unwrap_or(embedded);
+                    out.push(Message {
+                        role: "tool-result".into(),
+                        text,
+                        turn,
+                        images: vec![],
+                    });
+                    continue;
+                }
                 let text = crate::providers::plain(it.get("content").unwrap_or(&Value::Null));
                 let image_list = image_urls(it.get("content").unwrap_or(&Value::Null));
                 if !text.is_empty() || !image_list.is_empty() {
@@ -146,6 +224,7 @@ pub fn html(items: &[Value], title: &str) -> String {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;")
+            .replace('"', "&quot;")
     };
     let mut body = String::new();
     for m in collect(items) {

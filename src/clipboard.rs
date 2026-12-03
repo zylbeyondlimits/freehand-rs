@@ -4,11 +4,26 @@ use serde_json::Value;
 use std::process::Stdio;
 
 pub async fn copy_text(text: &str) -> Result<()> {
-    let mut child = tokio::process::Command::new("pbcopy")
+    use std::io::Write as _;
+    fn osc52(text: &str) -> Result<()> {
+        if text.len() <= 100_000 {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(text);
+            print!("\x1b]52;c;{b64}\x07");
+            let _ = std::io::stdout().flush();
+        }
+        Ok(())
+    }
+    let spawned = tokio::process::Command::new("pbcopy")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        // Without pbcopy (Linux, stripped macOS images) the terminal's own OSC 52
+        // clipboard is the only remaining channel.
+        Err(_) => return osc52(text),
+    };
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         stdin.write_all(text.as_bytes()).await?;
@@ -59,9 +74,10 @@ pub fn paste_image(max_bytes: usize) -> Result<Option<(String, Vec<u8>)>> {
         ("TIFF", "clip.tiff"),
     ] {
         let path = tmp.path().join(name);
+        let escaped = path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
         let script = format!(
             "set f to (open for access POSIX file \"{}\" with write permission)\ntry\nwrite (the clipboard as «class {}») to f\nend try\nclose access f",
-            path.display(),
+            escaped,
             class
         );
         let _ = std::process::Command::new("osascript")

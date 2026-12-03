@@ -123,6 +123,7 @@ async fn run_turn(
     cancel: CancellationToken,
     steer_inbox: crate::providers::SteerInbox,
     images: Vec<Value>,
+    append_user: bool,
 ) {
     let r = async {
         let cfg = crate::session::load_config(&root).map_err(|e| e.to_string())?;
@@ -130,9 +131,9 @@ async fn run_turn(
         let mut agent = crate::agent::Agent::new(&root, cfg, true, Some(events), cancel)
             .map_err(|e| e.to_string())?;
         agent.steer_inbox = steer_inbox;
-        if images.is_empty() {
+        if append_user && images.is_empty() {
             agent.append_user(&text);
-        } else {
+        } else if append_user {
             use base64::Engine;
             for image in &images {
                 if let Some(url) = image.get("image_url").and_then(Value::as_str)
@@ -292,6 +293,36 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut pastes: HashMap<String, String> = HashMap::new();
     let mut next_image = 1usize;
     let mut next_paste = 1usize;
+    if let Ok(mut agent_probe) = crate::transcript::Transcript::new(&current_root)
+        .load_initial()
+        .map(|_| ())
+    {
+        let _ = &mut agent_probe;
+    }
+    let meta_zero = crate::fs_util::read_json(&current_root.join(".state/meta.json"))
+        .ok()
+        .flatten()
+        .and_then(|m| m.get("model_calls").and_then(Value::as_u64))
+        .unwrap_or(0)
+        == 0;
+    let has_task = crate::fs_util::read_json(&current_root.join("session.json"))
+        .ok()
+        .flatten()
+        .and_then(|t| {
+            t.get("preview")
+                .and_then(Value::as_str)
+                .map(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(false);
+    if meta_zero && has_task {
+        running = true;
+        status = "working…".into();
+        let tx2 = tx.clone();
+        let r = current_root.clone();
+        let c = cancel.clone();
+        let inbox = steer_inbox.clone();
+        tokio::spawn(run_turn(r, String::new(), tx2, c, inbox, vec![], false));
+    }
     loop {
         guard.terminal.draw(|f| {
             let chunks = Layout::default()
@@ -373,7 +404,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                             if !running {
                                                 running = true; cancel = CancellationToken::new(); status = "working…".into();
                                                 let tx2 = tx.clone(); let r = current_root.clone(); let c = cancel.clone(); let inbox = steer_inbox.clone();
-                                                tokio::spawn(run_turn(r, prompt, tx2, c, inbox, vec![]));
+                                                tokio::spawn(run_turn(r, prompt, tx2, c, inbox, vec![], true));
                                             } else if let Ok(mut q) = steer_inbox.lock() { q.push_back((prompt, vec![])); }
                                         }
                                     } else if let Some(cmd) = text.strip_prefix('!') {
@@ -384,7 +415,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                         status = "working…".into();
                                         let tx2 = tx.clone(); let r = current_root.clone(); let c = cancel.clone();
                                         let inbox = steer_inbox.clone();
-                                        tokio::spawn(run_turn(r, text, tx2, c, inbox, images));
+                                        tokio::spawn(run_turn(r, text, tx2, c, inbox, images, true));
                                     } else {
                                         if let Ok(mut q) = steer_inbox.lock() { q.push_back((text.clone(), images.clone())); }
                                         scroll.push(Line::from("[steering input queued]"));

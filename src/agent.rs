@@ -180,12 +180,31 @@ impl Agent {
             .provider
             .user(&[json!({"type":"input_text","text":text})]);
         self.transcript.items.push(item);
+        let _ = crate::session::append_message(&self.root, json!({"kind":"user","text":text}));
         self.mark_user_accepted();
     }
 
     pub fn append_user_parts(&mut self, parts: Vec<Value>) {
+        let text = parts
+            .iter()
+            .filter(|p| p.get("type").and_then(Value::as_str) == Some("input_text"))
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<String>();
+        let images = parts
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.get("type").and_then(Value::as_str),
+                    Some("input_image" | "image" | "image_url")
+                )
+            })
+            .count();
         let item = self.provider.user(&parts);
         self.transcript.items.push(item);
+        let _ = crate::session::append_message(
+            &self.root,
+            json!({"kind":"user","text":text,"images":images}),
+        );
         self.mark_user_accepted();
     }
 
@@ -742,6 +761,10 @@ impl Agent {
                     }
                     empty_streak=0;
                     self.last_reply=text.clone();
+                    let _ = crate::session::append_message(
+                        &self.root,
+                        json!({"kind":"assistant","text":text,"turn":self.turn}),
+                    );
                     self.append_status_note();
                     self.transcript.save(true)?;
                     hooks.run("post_turn",json!({"turn":self.turn,"reply":text}),Some(&self.cancel));

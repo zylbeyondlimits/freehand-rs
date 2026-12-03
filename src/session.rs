@@ -88,6 +88,34 @@ pub fn context_block(cwd: &Path, trusted: bool) -> String {
     format!("<context>\n{}\n</context>\n\n", parts.join("\n"))
 }
 
+pub fn append_message(root: &Path, mut entry: Value) -> Result<String> {
+    let id = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    entry["id"] = json!(id);
+    if entry.get("time").is_none() {
+        entry["time"] = json!(chrono::Utc::now().to_rfc3339());
+    }
+    let path = root.join("messages.json");
+    let mut messages = fs_util::read_json(&path)?.unwrap_or_else(|| json!([]));
+    if !messages.is_array() {
+        messages = json!([]);
+    }
+    messages.as_array_mut().unwrap().push(entry);
+    fs_util::atomic_write_json(&path, &messages)?;
+    Ok(messages
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string())
+}
+
 pub fn create(cwd: &Path, task: &str, interactive: bool, overrides: &Value) -> Result<PathBuf> {
     fs_util::ensure_private_dir(&fs_util::freehand_home())?;
     fs::create_dir_all(sessions_root())?;
@@ -114,6 +142,10 @@ pub fn create(cwd: &Path, task: &str, interactive: bool, overrides: &Value) -> R
         None,
     )?;
     fs_util::atomic_write_json(&root.join("messages.json"), &json!([]))?;
+    append_message(
+        &root,
+        json!({"kind":"user","text":first_user_text(task),"context":task_text}),
+    )?;
     fs_util::atomic_write_text(&root.join("log/journal.jsonl"), "")?;
     let info = json!({"id":id,"cwd":fs_util::canonicalize(cwd).to_string_lossy(),"project":cwd.file_name().and_then(|n|n.to_str()).unwrap_or(""),"created":chrono::Utc::now().to_rfc3339(),"interactive":interactive,"title":first_user_text(task),"preview":first_user_text(task)});
     fs_util::atomic_write_json(&root.join("session.json"), &info)?;

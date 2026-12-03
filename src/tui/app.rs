@@ -290,7 +290,14 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 if running { cancel.cancel(); status = "cancelling…".into(); } else { break; }
                             }
                             (KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) && input.text.is_empty() && !running => break,
+                            (KeyCode::Esc, _) if input.mode == super::input::InputMode::ViInsert => {
+                                input.mode = super::input::InputMode::ViNormal;
+                            }
+                            (KeyCode::Esc, _) if input.mode == super::input::InputMode::ViVisualBlock => {
+                                input.mode = super::input::InputMode::ViNormal;
+                            }
                             (KeyCode::Esc, _) if running => { cancel.cancel(); status = "cancelling…".into(); }
+                            (KeyCode::Esc, _) if !input.text.is_empty() => { input.text.clear(); input.cursor = 0; }
                             (KeyCode::Enter, _) => {
                                 if let Some(mut text) = input.submit() {
                                     for (token, body) in pastes.drain() {
@@ -354,7 +361,32 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 }
                             }
                             (KeyCode::Char('/'), _) if input.text.is_empty() => { input.insert('/'); }
-                            (KeyCode::Char(c), _) => input.insert(c),
+                            (KeyCode::Char('i'), _) if input.mode == super::input::InputMode::ViNormal => {
+                                input.mode = super::input::InputMode::ViInsert;
+                            }
+                            (KeyCode::Char('a'), _) if input.mode == super::input::InputMode::ViNormal => {
+                                if input.cursor < input.text.len() { input.cursor += input.text[input.cursor..].chars().next().map(char::len_utf8).unwrap_or(0); }
+                                input.mode = super::input::InputMode::ViInsert;
+                            }
+                            (KeyCode::Char('A'), _) if input.mode == super::input::InputMode::ViNormal => {
+                                input.cursor = input.text.len();
+                                input.mode = super::input::InputMode::ViInsert;
+                            }
+                            (KeyCode::Char('h') | KeyCode::Left, _) if input.mode != super::input::InputMode::Emacs => {
+                                input.cursor = input.text[..input.cursor].char_indices().next_back().map(|(i, _)| i).unwrap_or(0);
+                            }
+                            (KeyCode::Char('l') | KeyCode::Right, _) if input.mode != super::input::InputMode::Emacs => {
+                                if input.cursor < input.text.len() { input.cursor += input.text[input.cursor..].chars().next().map(char::len_utf8).unwrap_or(0); }
+                            }
+                            (KeyCode::Char('0') | KeyCode::Home, _) if input.mode != super::input::InputMode::Emacs => input.cursor = 0,
+                            (KeyCode::Char('$') | KeyCode::End, _) if input.mode != super::input::InputMode::Emacs => input.cursor = input.text.len(),
+                            (KeyCode::Char('x'), _) if input.mode != super::input::InputMode::Emacs => {
+                                if input.cursor < input.text.len() {
+                                    let end = input.cursor + input.text[input.cursor..].chars().next().map(char::len_utf8).unwrap_or(0);
+                                    input.text.replace_range(input.cursor..end, "");
+                                }
+                            }
+                            (KeyCode::Char(c), _) if input.mode != super::input::InputMode::ViNormal && input.mode != super::input::InputMode::ViVisualBlock => input.insert(c),
                             (KeyCode::Backspace, _) => input.backspace(),
                             (KeyCode::Left, _) => {
                                 input.cursor = input.text[..input.cursor].char_indices().next_back().map(|(i, _)| i).unwrap_or(0);

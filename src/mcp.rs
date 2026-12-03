@@ -221,6 +221,14 @@ pub async fn http_request_timeout(
     let resp = tokio::time::timeout(timeout, req.send())
         .await
         .context("MCP request timed out")??;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!(
+            "MCP server rejected the request with HTTP {status}: {}",
+            body.chars().take(300).collect::<String>()
+        );
+    }
     let session = resp
         .headers()
         .get("mcp-session-id")

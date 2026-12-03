@@ -886,3 +886,127 @@ fn scrollback_stream_updates_single_block_in_place() {
     let text = sb.copy_text();
     assert!(text.contains("hello world"), "{text}");
 }
+
+#[test]
+#[serial_test::serial]
+fn logout_does_not_deadlock_and_clears_state() {
+    let home = tempfile::tempdir().unwrap();
+    let fh = home.path().join(".freehand");
+    std::fs::create_dir_all(&fh).unwrap();
+    std::fs::write(
+        fh.join("auth.json"),
+        serde_json::to_string(&json!({"active":"a","accounts":{"a":{"access_token":"x","refresh_token":"y","client_id":"c","exp":1}},"api_keys":{"OPENAI_API_KEY":"sk-test"}})).unwrap(),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+        .args(["logout"])
+        .env("FREEHAND_HOME", &fh)
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    // The command completing at all proves there is no flock self-deadlock.
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let auth: Value =
+        serde_json::from_str(&std::fs::read_to_string(fh.join("auth.json")).unwrap()).unwrap();
+    assert!(
+        auth.get("accounts")
+            .and_then(Value::as_object)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(auth["api_keys"].get("OPENAI_API_KEY").is_none());
+}
+
+#[test]
+#[serial_test::serial]
+fn logout_service_clears_its_own_env_key() {
+    let home = tempfile::tempdir().unwrap();
+    let fh = home.path().join(".freehand");
+    std::fs::create_dir_all(&fh).unwrap();
+    std::fs::write(
+        fh.join("auth.json"),
+        serde_json::to_string(&json!({"accounts":{},"api_keys":{"ANTHROPIC_API_KEY":"sk-ant","OPENAI_API_KEY":"sk-oai"}})).unwrap(),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+        .args(["logout", "anthropic"])
+        .env("FREEHAND_HOME", &fh)
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let auth: Value =
+        serde_json::from_str(&std::fs::read_to_string(fh.join("auth.json")).unwrap()).unwrap();
+    assert!(
+        auth["api_keys"].get("ANTHROPIC_API_KEY").is_none(),
+        "anthropic key removed"
+    );
+    assert_eq!(
+        auth["api_keys"]
+            .get("OPENAI_API_KEY")
+            .and_then(Value::as_str),
+        Some("sk-oai"),
+        "unrelated keys survive"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn credentials_problem_preserves_resumed_sessions() {
+    // Resuming with `-c` and a broken/missing credential must never delete the existing session.
+    let home = tempfile::tempdir().unwrap();
+    let fh = home.path().join(".freehand");
+    std::fs::create_dir_all(&fh).unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    // First create a session normally.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+        .args([
+            "-p",
+            "hi",
+            "--json",
+            "--provider",
+            "openai-responses",
+            "--api-base",
+            "http://127.0.0.1:1/v1",
+            "--model",
+            "gpt-5",
+        ])
+        .current_dir(cwd.path())
+        .env("FREEHAND_HOME", &fh)
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let root = stdout
+        .lines()
+        .find_map(|l| serde_json::from_str::<Value>(l).ok())
+        .and_then(|v| v.get("path").and_then(Value::as_str).map(str::to_string))
+        .expect("session created");
+    assert!(std::path::Path::new(&root).exists());
+    // Resume it with auth auto and no credentials anywhere: the error must not delete the session.
+    let out2 = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+        .args(["-c", "-p", "again", "--json"])
+        .current_dir(cwd.path())
+        .env("FREEHAND_HOME", &fh)
+        .env("HOME", home.path())
+        .env_remove("OPENAI_API_KEY")
+        .output()
+        .unwrap();
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        stdout2.contains("credentials") || stdout2.contains("error") || !out2.status.success(),
+        "missing credentials surface an error: {stdout2}"
+    );
+    assert!(
+        std::path::Path::new(&root).exists(),
+        "resumed session must survive credentials errors"
+    );
+}

@@ -6,10 +6,23 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
+fn unmark_cache(item: &Value) -> Value {
+    let mut item = item.clone();
+    if let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) {
+        for part in content {
+            if let Some(obj) = part.as_object_mut() {
+                obj.remove("cache_control");
+            }
+        }
+    }
+    item
+}
+
 pub struct CallTrace {
     pub dir: PathBuf,
     pub request_n: usize,
     blobs: HashMap<String, usize>,
+    last: Vec<String>,
 }
 
 impl CallTrace {
@@ -40,6 +53,7 @@ impl CallTrace {
             dir,
             request_n: 0,
             blobs: HashMap::new(),
+            last: Vec::new(),
         };
         me.rebuild_index();
         Ok(Some(me))
@@ -56,11 +70,25 @@ impl CallTrace {
             }
         }
         if let Ok(file) = fs::File::open(self.dir.join("requests.jsonl")) {
-            self.request_n = BufReader::new(file)
-                .lines()
-                .map_while(Result::ok)
-                .filter(|l| l.contains("\"kind\":\"request\""))
-                .count();
+            self.request_n = 0;
+            self.last.clear();
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if v.get("kind").and_then(Value::as_str) != Some("request") {
+                    continue;
+                }
+                self.request_n = self
+                    .request_n
+                    .max(v.get("n").and_then(Value::as_u64).unwrap_or(0) as usize);
+                let keep = v.get("keep").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let mut hs = self.last[..keep.min(self.last.len())].to_vec();
+                if let Some(add) = v.get("add").and_then(Value::as_array) {
+                    hs.extend(add.iter().filter_map(Value::as_str).map(str::to_string));
+                }
+                self.last = hs;
+            }
         }
     }
     fn blob(&mut self, file: &mut fs::File, value: &Value) -> Result<String> {
@@ -86,16 +114,30 @@ impl CallTrace {
             .create(true)
             .append(true)
             .open(self.dir.join("blobs.jsonl"))?;
-        let mut entries = Vec::new();
-        if let Some(arr) = body.get(key).and_then(Value::as_array) {
-            for v in arr {
-                entries.push(self.blob(&mut blobs, v)?);
-            }
+        let unmarked_items: Vec<Value> = body
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(unmark_cache)
+            .collect();
+        let hs = unmarked_items
+            .iter()
+            .map(|v| self.blob(&mut blobs, v))
+            .collect::<Result<Vec<_>>>()?;
+        let mut keep = 0;
+        while keep < hs.len().min(self.last.len()) && hs[keep] == self.last[keep] {
+            keep += 1;
         }
-        let mut rec = json!({"n":self.request_n,"kind":"request","ts":chrono::Utc::now().to_rfc3339(),"turn":turn,"key":key,"raw":body,"sha":fs_util::sha256_hex(&raw),"bytes":raw.len(),"items":entries});
+        let mut frame = body.clone();
+        frame[key] = json!("<items>");
+        let frame = self.blob(&mut blobs, &frame)?;
+        let mut rec = json!({"n":self.request_n,"kind":"request","ts":chrono::Utc::now().to_rfc3339(),"turn":turn,"frame":frame,"key":key,"keep":keep,"add":hs[keep..],"items":hs.len(),"sha":fs_util::sha256_hex(&raw),"bytes":raw.len()});
         if let Some(points) = cache_points {
             rec["cache_points"] = json!(points);
         }
+        self.last = hs;
         self.append(&rec)
     }
     pub fn record(&mut self, kind: &str, turn: usize, data: Value) -> Result<()> {
@@ -125,30 +167,66 @@ pub fn verify(dir: &Path) -> Result<VerifyResult> {
     let mut total = 0;
     let mut exact = 0;
     let mut bad = Vec::new();
+    let mut blob_values = HashMap::new();
+    if let Ok(file) = fs::File::open(dir.join("blobs.jsonl")) {
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && let (Some(h), Some(value)) = (v.get("h").and_then(Value::as_str), v.get("v"))
+            {
+                blob_values.insert(h.to_string(), value.clone());
+            }
+        }
+    }
     let file = fs::File::open(dir.join("requests.jsonl"))
         .with_context(|| format!("open {}", dir.join("requests.jsonl").display()))?;
+    let mut last: Vec<String> = Vec::new();
     for line in BufReader::new(file).lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        let rec: Value = serde_json::from_str(&line)?;
+        let Ok(rec) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
         if rec.get("kind").and_then(Value::as_str) != Some("request") {
             continue;
         }
         total += 1;
         let n = rec.get("n").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let ok = if let (Some(raw), Some(sha)) =
-            (rec.get("raw"), rec.get("sha").and_then(Value::as_str))
-        {
-            serde_json::to_vec(raw)
-                .ok()
-                .map(|b| fs_util::sha256_hex(&b) == sha)
-                .unwrap_or(false)
+        let keep = rec.get("keep").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let mut hs = last[..keep.min(last.len())].to_vec();
+        if let Some(add) = rec.get("add").and_then(Value::as_array) {
+            hs.extend(add.iter().filter_map(Value::as_str).map(str::to_string));
+        }
+        let key = rec.get("key").and_then(Value::as_str).unwrap_or("input");
+        let ok = (|| {
+            let frame_h = rec.get("frame").and_then(Value::as_str)?;
+            let mut body = blob_values.get(frame_h)?.clone();
+            let mut items = Vec::new();
+            for h in &hs {
+                items.push(blob_values.get(h)?.clone());
+            }
+            if let Some(points) = rec.get("cache_points").and_then(Value::as_array) {
+                for p in points.iter().filter_map(Value::as_u64) {
+                    if let Some(item) = items.get_mut(p as usize)
+                        && let Some(content) = item.get_mut("content").and_then(Value::as_array_mut)
+                        && let Some(last_part) = content.last_mut()
+                    {
+                        last_part["cache_control"] = json!({"type":"ephemeral"});
+                    }
+                }
+            }
+            body[key] = json!(items);
+            let raw = serde_json::to_vec(&body).ok()?;
+            Some(fs_util::sha256_hex(&raw) == rec.get("sha").and_then(Value::as_str)?)
+        })()
+        .unwrap_or(false);
+        if ok {
+            exact += 1
         } else {
-            false
-        };
-        if ok { exact += 1 } else { bad.push(n) }
+            bad.push(n)
+        }
+        last = hs;
     }
     Ok(VerifyResult { total, exact, bad })
 }

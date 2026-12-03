@@ -159,7 +159,22 @@ pub fn expand_custom(input: &str, cwd: &Path) -> Option<String> {
             });
         }
     }
-    None
+    let builtin = match name.as_str() {
+        "init" => Some(
+            "Look through this repository and write an AGENTS.md at its root for coding agents that work here: how to set it up, build, lint and run the tests (the exact commands), how the code is laid out, and the conventions and rules that matter here. Keep it short and specific to this repository. If there is an AGENTS.md already, improve it rather than starting over.\n\n$ARGUMENTS",
+        ),
+        "review" => Some(
+            "Review my uncommitted changes (`git diff` and `git diff --staged`, and new files) as a careful reviewer would: bugs, missed cases, and anything that does not do what it seems to mean, most important first, each with the file and line. Do not change any file.\n\n$ARGUMENTS",
+        ),
+        _ => None,
+    };
+    builtin.map(|body| {
+        if args.is_empty() {
+            body.replace("\n\n$ARGUMENTS", "")
+        } else {
+            body.replace("$ARGUMENTS", &args)
+        }
+    })
 }
 
 pub fn builtins_json() -> Value {

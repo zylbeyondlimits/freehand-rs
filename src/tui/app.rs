@@ -111,6 +111,21 @@ fn run_editor_suspended(guard: &mut TerminalGuard, path: &Path, initial: &str) -
     result
 }
 
+fn suspend_and_resume(guard: &mut TerminalGuard) -> Result<()> {
+    guard.restore();
+    unsafe {
+        libc::raise(libc::SIGSTOP);
+    }
+    enable_raw_mode()?;
+    let mut out = io::stdout();
+    execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
+    if guard.mouse {
+        execute!(out, EnableMouseCapture)?;
+    }
+    guard.terminal.clear()?;
+    Ok(())
+}
+
 enum AgentMsg {
     Line(String),
     Tool(String),
@@ -423,6 +438,9 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                 match ev {
                     Event::Key(KeyEvent { code, modifiers, .. }) => {
                         match (code, modifiers) {
+                            (KeyCode::Char('z'), m) if m.contains(KeyModifiers::CONTROL) => {
+                                if let Err(e) = suspend_and_resume(&mut guard) { status = format!("resume failed: {e}"); }
+                            }
                             (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => {
                                 if running { cancel.cancel(); status = "cancelling…".into(); } else { break; }
                             }

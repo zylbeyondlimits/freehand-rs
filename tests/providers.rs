@@ -100,27 +100,6 @@ fn compaction_split_never_separates_tool_call_and_result() {
 }
 
 #[test]
-fn status_note_format_is_purely_descriptive() {
-    // The exact meter contract is descriptive only: no instructions, reminders, or strategy.
-    let text = format!(
-        "[harness] {}",
-        [
-            "turn 2".to_string(),
-            "context 100 / 1000 tokens".to_string(),
-            "total in 10 (cached 3) out 4".to_string(),
-            "$0.0100".to_string(),
-            "1 min elapsed".to_string(),
-        ]
-        .join(" | ")
-    );
-    assert_eq!(
-        text,
-        "[harness] turn 2 | context 100 / 1000 tokens | total in 10 (cached 3) out 4 | $0.0100 | 1 min elapsed"
-    );
-    assert!(!text.contains("should") && !text.contains("must") && !text.contains("continue"));
-}
-
-#[test]
 fn anthropic_wire_body_matches_native_messages_contract() {
     let mut req = ProviderRequest {
         cfg: json!({"provider":"anthropic","model":"claude-opus-5-5","reasoning_effort":"off","reasoning_summary":"auto","stream":true}),

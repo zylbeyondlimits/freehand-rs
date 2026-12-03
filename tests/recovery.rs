@@ -109,27 +109,30 @@ fn run_cli(base: &str, home: &tempfile::TempDir, cwd: &tempfile::TempDir) -> std
 }
 
 #[test]
-fn rollback_on_400_preserves_latest_user_prompt() {
+fn permanent_400_without_edits_errors_but_keeps_user_prompt() {
+    // With no transcript edit pending there is nothing invalid to roll back: the error
+    // propagates instead of looping, and the accepted user message stays in transcript.json.
     let (base, bodies) = start_two("400 Bad Request", "");
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let out = run_cli(&base, &home, &cwd);
+    let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        out.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        stdout.contains("\"status\":\"error\"") || !out.status.success(),
+        "permanent 400 must surface as an error: {stdout}"
     );
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    let bodies = bodies.lock().unwrap();
-    assert_eq!(bodies.len(), 2);
-    let input = bodies[1].get("input").and_then(Value::as_array).unwrap();
-    let texts = serde_json::to_string(input).unwrap();
-    assert!(texts.contains("latest user prompt"), "{texts}");
+    let session = String::from_utf8_lossy(&out.stdout);
+    let root = session
+        .lines()
+        .find_map(|l| serde_json::from_str::<Value>(l).ok())
+        .and_then(|v| v.get("path").and_then(Value::as_str).map(str::to_string))
+        .expect("session path");
+    let transcript = std::fs::read_to_string(format!("{root}/transcript.json")).unwrap();
     assert!(
-        texts.contains("The API rejected the edited context"),
-        "{texts}"
+        transcript.contains("latest user prompt"),
+        "user prompt must survive the failed turn: {transcript}"
     );
+    drop(bodies);
 }
 
 #[test]

@@ -47,13 +47,14 @@ impl Transcript {
         self.sha = fs_util::sha256_hex(&raw);
         self.saved_len = self.items.len();
         self.saved_bytes = raw.len();
-        if good {
+        // An edited transcript becomes "last good" only once the API has accepted it; a
+        // crashed or unvalidated turn never does. Only API success clears edited_pending.
+        if good && !self.edited_pending {
             fs_util::atomic_write_bytes(
                 &self.state_dir.join("transcript.last_good.json"),
                 &raw,
                 None,
             )?;
-            self.edited_pending = false;
         }
         Ok(raw)
     }

@@ -204,10 +204,15 @@ fn completed_edited_turn_becomes_last_good() {
     t.edited_pending = true;
     t.items
         .push(serde_json::json!({"role":"assistant","content":"done"}));
+    // While an edit is unvalidated, even a good save must not overwrite the rollback baseline.
+    t.save(true).unwrap();
+    assert_eq!(t.last_good_items().unwrap().len(), 1);
+    assert!(t.edited_pending);
+    // Once the API accepts the turn the pending flag clears and the next save becomes last_good.
+    t.edited_pending = false;
     t.save(true).unwrap();
     let good = t.last_good_items().unwrap();
     assert_eq!(good.len(), 2);
-    assert!(!t.edited_pending);
 }
 
 #[test]

@@ -119,6 +119,7 @@ pub struct Agent {
     pub last_reply: String,
     pub status: String,
     pub request_ends: Vec<usize>,
+    pub edit_boundary: Option<usize>,
 }
 
 struct PreparedCall {
@@ -233,6 +234,7 @@ impl Agent {
             last_reply: String::new(),
             status: "running".into(),
             request_ends: Vec::new(),
+            edit_boundary: None,
         })
     }
 
@@ -570,19 +572,37 @@ impl Agent {
     }
 
     fn rollback_after_reject(&mut self, status: u16, body: &str) -> bool {
-        let before_len = self.transcript.items.len();
-        let good_len = self
-            .transcript
-            .last_good_items()
-            .map(|g| g.len())
-            .unwrap_or(0)
-            .min(before_len);
-        if self.transcript.rollback_preserving_tail(good_len).is_some() {
-            self.queue_note(format!("[harness] The API rejected the edited context with HTTP {status}: {}. The last valid context was restored; the newest user input and completed tool results were preserved.", body.chars().take(500).collect::<String>()));
-            true
-        } else {
-            false
+        // Only an unvalidated edit can be rolled back; a permanent rejection of an
+        // accepted transcript is a real error, not a recovery case.
+        if !self.transcript.edited_pending {
+            return false;
         }
+        let Some(good) = self.transcript.last_good_items() else {
+            return false;
+        };
+        // The tail is this turn's work appended after the edit boundary: the newest user
+        // input, model tool calls and completed tool results. Leading tail items already
+        // sitting at the end of last_good (e.g. the accepted user message) are not repeated.
+        let boundary = self
+            .edit_boundary
+            .unwrap_or(self.transcript.saved_len)
+            .min(self.transcript.items.len());
+        let tail = self.transcript.items[boundary..].to_vec();
+        let mut skip = 0usize;
+        while skip < tail.len()
+            && skip < good.len()
+            && tail[..=skip] == good[good.len() - skip - 1..]
+        {
+            skip += 1;
+        }
+        let kept = tail[skip..].to_vec();
+        self.transcript.items = good;
+        self.transcript.items.extend(kept);
+        self.transcript.edited_pending = false;
+        self.edit_boundary = None;
+        let _ = self.transcript.save(false);
+        self.queue_note(format!("[harness] The API rejected the edited context with HTTP {status}: {}. The last valid context was restored; the newest user input and completed tool results were preserved.", body.chars().take(500).collect::<String>()));
+        true
     }
 
     async fn send_with_recovery(&mut self) -> Result<Value> {
@@ -608,6 +628,7 @@ impl Agent {
                     for usage in early_usage {
                         self.account_usage(&usage);
                     }
+                    self.transcript.edited_pending = false; // the API accepted what we sent
                     return Ok(resp);
                 }
                 Err((err, early_usage)) => {
@@ -639,7 +660,7 @@ impl Agent {
                         if !recovered && self.rollback_after_reject(status, body) {
                             recovered = true;
                         }
-                        if !recovered {
+                        if !recovered || attempt >= max_retries {
                             self.status = "error".into();
                             anyhow::bail!("HTTP {status}: {}", err.body());
                         }
@@ -652,6 +673,10 @@ impl Agent {
                         && (code.as_deref() == Some("content_filter")
                             || body.contains("content_filter"))
                     {
+                        if attempt >= max_retries {
+                            self.status = "error".into();
+                            anyhow::bail!("content_filter retries exhausted");
+                        }
                         self.queue_note("[harness] The provider's safety classifier refused the previous response. Continue without repeating the refused content.");
                         self.flush_notes();
                         continue;
@@ -804,12 +829,14 @@ impl Agent {
     }
 
     async fn execute_calls_parallel(&mut self, calls: &[Value], hooks: &HookRunner) -> Result<()> {
+        let mut results: Vec<Value> = Vec::new();
         let mut prepared = Vec::new();
         for call in calls.iter() {
             match self.prepare_call(call, hooks) {
                 Err(result) => {
+                    results.push(result.clone());
                     self.transcript.items.push(result);
-                    let _ = self.transcript.save(false);
+                    let _ = self.transcript.save(true);
                 }
                 Ok(p) => prepared.push(p),
             }
@@ -832,16 +859,49 @@ impl Agent {
         }
         while let Some((p, outcome)) = futures.next().await {
             let result_item = self.finish_call(&p, outcome, hooks);
+            results.push(result_item.clone());
             self.transcript.items.push(result_item);
             if let Some(edit) = self.transcript.load_if_edited()? {
                 if let Some(error) = &edit.error {
                     self.queue_note(format!("[harness] transcript.json was edited into invalid JSON and the last valid in-memory context was restored: {error}"));
+                } else {
+                    self.edit_boundary = Some(edit.after);
                 }
                 self.emit(json!({"type":"context_edit","before":edit.before,"after":edit.after,"tail":edit.tail,"bytes_before":edit.bytes_before,"bytes_after":edit.bytes_after,"error":edit.error}));
             }
             // Checkpoint after each completed tool call, not only after the whole parallel batch.
-            let _ = self.transcript.save(false);
+            // Completed results are valid framework items, so they may become the rollback
+            // baseline whenever no unvalidated edit is pending.
+            let _ = self.transcript.save(true);
             self.flush_notes();
+        }
+        if self.provider.name() == providers::ANTHROPIC && results.len() > 1 {
+            // Anthropic requires parallel tool results grouped into one user message. Move the
+            // result items themselves rather than slicing by a pre-edit index, so mid-turn
+            // transcript edits that shrink or grow the context can never panic or corrupt it.
+            let mut blocks = Vec::new();
+            let mut other = Vec::new();
+            for r in &results {
+                if let Some(pos) = self.transcript.items.iter().rposition(|x| x == r) {
+                    self.transcript.items.remove(pos);
+                }
+                if r.get("role").and_then(Value::as_str) == Some("user")
+                    && let Some(arr) = r.get("content").and_then(Value::as_array)
+                    && arr
+                        .iter()
+                        .all(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                {
+                    blocks.extend(arr.iter().cloned());
+                } else {
+                    other.push(r.clone());
+                }
+            }
+            if !blocks.is_empty() {
+                self.transcript
+                    .items
+                    .push(json!({"role":"user","content":blocks}));
+            }
+            self.transcript.items.extend(other);
         }
         Ok(())
     }
@@ -887,6 +947,8 @@ impl Agent {
                 if let Some(edit)=self.transcript.load_if_edited()? {
                     if let Some(error)=&edit.error {
                         self.queue_note(format!("[harness] transcript.json was edited into invalid JSON and the last valid in-memory context was restored: {error}"));
+                    } else {
+                        self.edit_boundary=Some(edit.after);
                     }
                     self.emit(json!({"type":"context_edit","before":edit.before,"after":edit.after,"tail":edit.tail,"bytes_before":edit.bytes_before,"bytes_after":edit.bytes_after,"error":edit.error}));
                 }
@@ -937,20 +999,7 @@ impl Agent {
                     return Ok(text);
                 }
                 empty_streak=0;
-                let insert_at=self.transcript.items.len();
                 self.execute_calls_parallel(&calls,&hooks).await?;
-                if self.provider.name()==providers::ANTHROPIC {
-                    // Anthropic requires parallel tool results to be grouped into one user message.
-                    let new_items=self.transcript.items.split_off(insert_at);
-                    let mut blocks=Vec::new();let mut other=Vec::new();
-                    for it in new_items {
-                        if it.get("role").and_then(Value::as_str)==Some("user") && it.get("content").and_then(Value::as_array).is_some_and(|a|a.iter().all(|b|b.get("type").and_then(Value::as_str)==Some("tool_result"))) {
-                            blocks.extend(it.get("content").and_then(Value::as_array).cloned().unwrap_or_default());
-                        } else { other.push(it); }
-                    }
-                    if !blocks.is_empty(){self.transcript.items.push(json!({"role":"user","content":blocks}));}
-                    self.transcript.items.extend(other);
-                }
                 self.append_status_note();
                 self.transcript.save(true)?;
                 hooks.run("post_turn",json!({"turn":self.turn,"tool_calls":calls.len()}),Some(&self.cancel));

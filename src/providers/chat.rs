@@ -272,6 +272,19 @@ pub fn to_chat(
             out.push(json!({"role":"tool","tool_call_id":cid,"content":it.get("output").cloned().unwrap_or(Value::Null)}));
             continue;
         }
+        if it.get("role").and_then(Value::as_str) == Some("tool") {
+            let mut cid = it
+                .get("tool_call_id")
+                .or_else(|| it.get("call_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if mistral {
+                cid = mistral_id(&cid);
+            }
+            out.push(json!({"role":"tool","tool_call_id":cid,"content":it.get("content").cloned().unwrap_or(Value::Null)}));
+            continue;
+        }
         if it.get("role").and_then(Value::as_str) == Some("assistant") {
             let mut x = it.clone();
             if let Some(obj) = x.as_object_mut() {
@@ -344,9 +357,30 @@ pub fn to_chat(
         });
         if same_role {
             let a = normalized.last_mut().unwrap();
-            let at = plain(a.get("content").unwrap_or(&Value::Null));
-            let bt = plain(item.get("content").unwrap_or(&Value::Null));
-            a["content"] = json!(format!("{at}\n\n{bt}"));
+            let ac = a.get("content").cloned().unwrap_or(Value::Null);
+            let bc = item.get("content").cloned().unwrap_or(Value::Null);
+            if ac.is_array() || bc.is_array() {
+                let mut merged = ac.as_array().cloned().unwrap_or_else(|| {
+                    if ac.as_str().is_some_and(|t| !t.is_empty()) {
+                        vec![json!({"type":"text","text":ac})]
+                    } else {
+                        Vec::new()
+                    }
+                });
+                let bparts = bc.as_array().cloned().unwrap_or_else(|| {
+                    if bc.as_str().is_some_and(|t| !t.is_empty()) {
+                        vec![json!({"type":"text","text":bc})]
+                    } else {
+                        Vec::new()
+                    }
+                });
+                merged.extend(bparts);
+                a["content"] = json!(merged);
+            } else {
+                let at = plain(&ac);
+                let bt = plain(&bc);
+                a["content"] = json!(format!("{at}\n\n{bt}"));
+            }
         } else {
             normalized.push(item);
         }
@@ -368,7 +402,7 @@ impl ChatProvider {
             if t.get("type").and_then(Value::as_str) == Some("function") {
                 let mut x = t.clone();
                 if let Some(obj) = x.as_object_mut() {
-                    for k in ["cache_control", "defer_loading"] {
+                    for k in ["cache_control", "defer_loading", "type"] {
                         obj.remove(k);
                     }
                 }
@@ -719,6 +753,7 @@ impl ChatProvider {
             let mut reasoning = String::new();
             let mut details: Option<Value> = None;
             let mut active: HashMap<usize, PartialCall> = HashMap::new();
+            let mut wire_to_slot: HashMap<usize, usize> = HashMap::new();
             let mut done: Vec<PartialCall> = Vec::new();
             let mut usage: Option<Value> = None;
             let mut finish: Option<String> = None;
@@ -787,24 +822,38 @@ impl ChatProvider {
                         for c in calls {
                             let idx = c.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                             let id = c.get("id").and_then(Value::as_str).map(str::to_string);
-                            // Some gateways omit index or reuse 0 while transitioning ids. Treat an id change as a new active slot.
-                            let key = if id.is_some()
-                                && active.get(&idx).is_some_and(|p| {
-                                    p.id.as_deref() != id.as_deref() && p.id.is_some()
-                                }) {
-                                let used: HashSet<usize> = active.keys().copied().collect();
-                                (idx + 1..).find(|i| !used.contains(i)).unwrap_or(idx + 1)
-                            } else {
-                                idx
+                            // Some gateways reuse the same wire index for a new call once a new id
+                            // appears, and later argument chunks arrive with no id at all. Track
+                            // wire-index -> slot so id-less chunks stay on the right call.
+                            let key = match wire_to_slot.get(&idx).copied() {
+                                Some(slot) => {
+                                    let id_changed = id.is_some()
+                                        && active.get(&slot).is_some_and(|p| {
+                                            p.id.is_some() && p.id.as_deref() != id.as_deref()
+                                        });
+                                    if id_changed {
+                                        if let Some(p) = active.remove(&slot) {
+                                            done.push(p);
+                                        }
+                                        let used: HashSet<usize> = active.keys().copied().collect();
+                                        let fresh = (0..).find(|i| !used.contains(i)).unwrap_or(0);
+                                        wire_to_slot.insert(idx, fresh);
+                                        fresh
+                                    } else {
+                                        slot
+                                    }
+                                }
+                                None => {
+                                    let slot = if active.contains_key(&idx) {
+                                        let used: HashSet<usize> = active.keys().copied().collect();
+                                        (0..).find(|i| !used.contains(i)).unwrap_or(0)
+                                    } else {
+                                        idx
+                                    };
+                                    wire_to_slot.insert(idx, slot);
+                                    slot
+                                }
                             };
-                            if id.is_some()
-                                && active.get(&idx).is_some_and(|p| {
-                                    p.id.as_deref() != id.as_deref() && p.id.is_some()
-                                })
-                                && let Some(p) = active.remove(&idx)
-                            {
-                                done.push(p);
-                            }
                             let p = active.entry(key).or_insert_with(|| PartialCall {
                                 id: None,
                                 name: None,
@@ -835,12 +884,6 @@ impl ChatProvider {
                             }
                         }
                     }
-                    if finish.is_some() {
-                        break;
-                    }
-                }
-                if finish.is_some() {
-                    break;
                 }
             }
             for ev in dec.finish() {

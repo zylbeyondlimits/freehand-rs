@@ -1,5 +1,5 @@
 use freehand::{bash, compaction, config, fs_util, transcript::Transcript};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -513,5 +513,101 @@ fn markdown_preserves_nested_fences_tables_and_multiparagraph_lists() {
     assert!(
         code_line.spans.len() > 1,
         "syntect did not produce highlighted spans"
+    );
+}
+
+#[test]
+fn rewind_conversation_uses_stable_item_hash_not_message_position() {
+    let root = tempfile::tempdir().unwrap();
+    let first = json!({"role":"user","content":[{"type":"input_text","text":"first"}]});
+    let second = json!({"role":"user","content":[{"type":"input_text","text":"second"}]});
+    let mut transcript = freehand::transcript::Transcript::new(root.path());
+    transcript.items = vec![
+        first.clone(),
+        second.clone(),
+        json!({"role":"assistant","content":"answer"}),
+    ];
+    transcript.save(true).unwrap();
+    let second_sha =
+        freehand::fs_util::sha256_hex(serde_json::to_string(&second).unwrap().as_bytes());
+    freehand::session::append_message(root.path(), json!({"kind":"user","text":"first","items":0}))
+        .unwrap();
+    let id = freehand::session::append_message(
+        root.path(),
+        json!({"kind":"user","text":"second","items":99,"item_sha":second_sha}),
+    )
+    .unwrap();
+    let text = freehand::session::rewind_conversation(root.path(), &id).unwrap();
+    assert_eq!(text, "second");
+    assert_eq!(
+        transcript.items.len(),
+        3,
+        "test setup keeps original in-memory transcript"
+    );
+    let disk = freehand::transcript::Transcript::parse_items(
+        &std::fs::read(root.path().join("transcript.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        disk.len(),
+        1,
+        "stable item hash must override the stale positional items value"
+    );
+    let messages: Value =
+        serde_json::from_slice(&std::fs::read(root.path().join("messages.json")).unwrap()).unwrap();
+    assert_eq!(messages.as_array().unwrap().len(), 1);
+}
+
+#[serial_test::serial]
+#[test]
+fn snapshot_rewind_restores_owned_turn_files_and_refuses_conflicts() {
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("FREEHAND_HOME", home.path().join(".freehand"));
+    }
+    let work = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("a.txt"), "base").unwrap();
+    let snaps = freehand::snapshots::Snapshots::new(root.path(), work.path()).unwrap();
+    let c1 = snaps.snapshot("before turn 1").unwrap().unwrap();
+    std::fs::write(work.path().join("a.txt"), "turn one").unwrap();
+    std::fs::write(work.path().join("b.txt"), "turn one").unwrap();
+    snaps.finish(None).unwrap();
+    let c2 = snaps.snapshot("before turn 2").unwrap().unwrap();
+    std::fs::write(work.path().join("b.txt"), "turn two").unwrap();
+    snaps.finish(None).unwrap();
+
+    let restored = snaps.rewind_to(&c1).unwrap();
+    assert!(restored.contains(&"a.txt".to_string()));
+    assert!(restored.contains(&"b.txt".to_string()));
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("a.txt")).unwrap(),
+        "base"
+    );
+    assert!(!work.path().join("b.txt").exists());
+    assert!(freehand::snapshots::entries(root.path()).is_empty());
+    drop(c2);
+}
+
+#[serial_test::serial]
+#[test]
+fn snapshot_rewind_refuses_external_conflicts_without_restoring() {
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("FREEHAND_HOME", home.path().join(".freehand"));
+    }
+    let work = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("a.txt"), "base").unwrap();
+    let snaps = freehand::snapshots::Snapshots::new(root.path(), work.path()).unwrap();
+    let c1 = snaps.snapshot("before turn 1").unwrap().unwrap();
+    std::fs::write(work.path().join("a.txt"), "turn one").unwrap();
+    snaps.finish(None).unwrap();
+    std::fs::write(work.path().join("a.txt"), "external edit").unwrap();
+    let err = snaps.rewind_to(&c1).unwrap_err().to_string();
+    assert!(err.contains("changed outside"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("a.txt")).unwrap(),
+        "external edit"
     );
 }

@@ -369,6 +369,73 @@ impl Snapshots {
         Ok(())
     }
 
+    pub fn changes_between(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
+        self.name_status(from, to)
+    }
+
+    /// Restore files owned by the turns after `commit`, refusing to touch a file that was also changed outside
+    /// those owned turn intervals. Entries up to the checkpoint are retained; the checkpoint and later entries are
+    /// removed only after restoration succeeds.
+    pub fn rewind_to(&self, commit: &str) -> Result<Vec<String>> {
+        let entries = fs_util::read_json(&self.file)?.unwrap_or_else(|| json!([]));
+        let Some(arr) = entries.as_array() else {
+            anyhow::bail!("snapshots.json is not an array");
+        };
+        let Some(pos) = arr
+            .iter()
+            .position(|e| e.get("commit").and_then(Value::as_str) == Some(commit))
+        else {
+            anyhow::bail!("snapshot checkpoint is not recorded in this session");
+        };
+        let Some(now) = self.commit_current("before rewind")? else {
+            return Ok(Vec::new());
+        };
+        let mut owned = std::collections::HashSet::new();
+        let mut external = std::collections::HashSet::new();
+        let mut previous_end: Option<String> = None;
+        for entry in &arr[pos..] {
+            let Some(start) = entry.get("commit").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(end) = entry.get("end").and_then(Value::as_str) {
+                for (_, path) in self.name_status(start, end)? {
+                    owned.insert(path);
+                }
+                if let Some(prev) = previous_end.take() {
+                    for (_, path) in self.name_status(&prev, start)? {
+                        external.insert(path);
+                    }
+                }
+                previous_end = Some(end.to_string());
+            } else {
+                anyhow::bail!(
+                    "a later checkpoint has no end boundary, so file ownership cannot be verified"
+                );
+            }
+        }
+        if let Some(prev) = previous_end {
+            for (_, path) in self.name_status(&prev, &now)? {
+                external.insert(path);
+            }
+        }
+        let conflict: Vec<String> = owned.intersection(&external).cloned().collect();
+        if !conflict.is_empty() {
+            anyhow::bail!(
+                "these files changed outside the rewound turns; nothing was restored: {}",
+                conflict.join(", ")
+            );
+        }
+        let mut changes = self.name_status(commit, &now)?;
+        changes.retain(|(_, path)| owned.contains(path));
+        self.restore_changes(commit, &changes)?;
+        let mut entries = entries;
+        if let Some(a) = entries.as_array_mut() {
+            a.truncate(pos);
+        }
+        fs_util::atomic_write_json(&self.file, &entries)?;
+        Ok(changes.into_iter().map(|(_, path)| path).collect())
+    }
+
     pub fn undo(&self) -> Result<bool> {
         let entries = fs_util::read_json(&self.file)?.unwrap_or_else(|| json!([]));
         let Some(arr) = entries.as_array() else {
@@ -418,6 +485,25 @@ impl Snapshots {
     }
 }
 
+pub fn set_last_message_id(root: &Path, message_id: &str) -> Result<()> {
+    let file = root.join("snapshots.json");
+    if let Some(mut entries) = fs_util::read_json(&file)?
+        && let Some(last) = entries.as_array_mut().and_then(|a| a.last_mut())
+    {
+        last["message_id"] = json!(message_id);
+        fs_util::atomic_write_json(&file, &entries)?;
+    }
+    Ok(())
+}
+
+pub fn entries(root: &Path) -> Vec<Value> {
+    fs_util::read_json(&root.join("snapshots.json"))
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
 pub fn finish_for(root: &Path) -> Result<()> {
     let cfg = crate::session::load_config(root)?;
     let workdir = cfg
@@ -425,5 +511,13 @@ pub fn finish_for(root: &Path) -> Result<()> {
         .and_then(Value::as_str)
         .unwrap_or(".")
         .to_string();
-    Snapshots::new(root, Path::new(&workdir))?.finish(None)
+    let snapshots = Snapshots::new(root, Path::new(&workdir))?;
+    snapshots.finish(None)?;
+    if let Some(end) = entries(root)
+        .last()
+        .and_then(|e| e.get("end").and_then(Value::as_str).map(str::to_string))
+    {
+        let _ = crate::session::update_last_message(root, "end", json!(end));
+    }
+    Ok(())
 }

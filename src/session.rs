@@ -127,6 +127,15 @@ pub fn update_last_message(root: &Path, key: &str, value: Value) -> Result<()> {
     Ok(())
 }
 
+pub fn last_message_id(root: &Path) -> Option<String> {
+    fs_util::read_json(&root.join("messages.json"))
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_array().cloned())
+        .and_then(|a| a.last().cloned())
+        .and_then(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+}
+
 pub const TITLE_PROMPT: &str = "You name conversations. Given the start of one, reply with a title for it and nothing else: at most six words, in the language the person writes in, without quotes, Markdown or a full stop. Do not call a tool.";
 
 pub fn clean_title(reply: &str) -> String {
@@ -371,6 +380,54 @@ pub fn find(query: Option<&str>, cwd: &Path) -> Result<PathBuf> {
         }
     }
     best.map(|x| x.1).context("no session for this directory")
+}
+
+pub fn rewind_conversation(root: &Path, message_id: &str) -> Result<String> {
+    let mut transcript = crate::transcript::Transcript::new(root);
+    transcript.load_initial()?;
+    let path = root.join("messages.json");
+    let mut messages = fs_util::read_json(&path)?.unwrap_or_else(|| json!([]));
+    let Some(arr) = messages.as_array() else {
+        anyhow::bail!("messages.json is not an array");
+    };
+    let Some((pos, record)) = arr
+        .iter()
+        .enumerate()
+        .find(|(_, e)| e.get("id").and_then(Value::as_str) == Some(message_id))
+    else {
+        anyhow::bail!("message checkpoint not found");
+    };
+    if record.get("kind").and_then(Value::as_str) != Some("user") {
+        anyhow::bail!("only user-message checkpoints can be rewound");
+    }
+    let text = record
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let cut = record
+        .get("item_sha")
+        .and_then(Value::as_str)
+        .and_then(|sha| {
+            transcript.items.iter().rposition(|item| {
+                fs_util::sha256_hex(serde_json::to_string(item).unwrap_or_default().as_bytes())
+                    == sha
+            })
+        })
+        .or_else(|| {
+            record
+                .get("items")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+        })
+        .unwrap_or(transcript.items.len());
+    transcript.items.truncate(cut.min(transcript.items.len()));
+    transcript.save(true)?;
+    if let Some(a) = messages.as_array_mut() {
+        a.truncate(pos);
+    }
+    fs_util::atomic_write_json(&path, &messages)?;
+    Ok(text)
 }
 
 pub fn fork(root: &Path) -> Result<PathBuf> {

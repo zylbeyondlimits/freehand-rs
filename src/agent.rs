@@ -247,35 +247,30 @@ impl Agent {
         let item = self
             .provider
             .user(&[json!({"type":"input_text","text":text})]);
+        let item_sha =
+            crate::fs_util::sha256_hex(serde_json::to_string(&item).unwrap_or_default().as_bytes());
         self.transcript.items.push(item);
         let _ = crate::session::append_message(
             &self.root,
-            json!({"kind":"user","text":text,"items":items_before}),
+            json!({"kind":"user","text":text,"items":items_before,"item_sha":item_sha}),
         );
         self.mark_user_accepted();
     }
 
-    pub fn append_user_parts(&mut self, parts: Vec<Value>) {
+    pub fn append_user_parts(&mut self, parts: Vec<Value>, images: Vec<Value>) {
         let items_before = self.transcript.items.len();
         let text = parts
             .iter()
             .filter(|p| p.get("type").and_then(Value::as_str) == Some("input_text"))
             .filter_map(|p| p.get("text").and_then(Value::as_str))
             .collect::<String>();
-        let images = parts
-            .iter()
-            .filter(|p| {
-                matches!(
-                    p.get("type").and_then(Value::as_str),
-                    Some("input_image" | "image" | "image_url")
-                )
-            })
-            .count();
         let item = self.provider.user(&parts);
+        let item_sha =
+            crate::fs_util::sha256_hex(serde_json::to_string(&item).unwrap_or_default().as_bytes());
         self.transcript.items.push(item);
         let _ = crate::session::append_message(
             &self.root,
-            json!({"kind":"user","text":text,"images":images,"items":items_before}),
+            json!({"kind":"user","text":text,"images":images,"items":items_before,"item_sha":item_sha}),
         );
         self.mark_user_accepted();
     }
@@ -862,6 +857,9 @@ impl Agent {
         })();
         if let Some(commit) = start_commit {
             let _ = crate::session::update_last_message(&self.root, "commit", json!(commit));
+            if let Some(message_id) = crate::session::last_message_id(&self.root) {
+                let _ = crate::snapshots::set_last_message_id(&self.root, &message_id);
+            }
         }
         let hooks = HookRunner::from_config(&self.config, self.workdir());
         hooks.run(

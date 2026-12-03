@@ -177,6 +177,13 @@ impl ToolTail {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RewindTarget {
+    message_id: String,
+    commit: String,
+    restore_files: bool,
+}
+
 #[derive(Debug)]
 enum PickerAction {
     Model,
@@ -185,6 +192,7 @@ enum PickerAction {
     Skills,
     Mcp,
     Command,
+    Rewind(std::collections::HashMap<String, RewindTarget>),
 }
 
 struct ActivePicker {
@@ -312,6 +320,93 @@ fn mcp_picker() -> ActivePicker {
     }
 }
 
+fn rewind_picker(root: &Path) -> ActivePicker {
+    let mut rows = Vec::new();
+    let mut targets = std::collections::HashMap::new();
+    let messages = crate::fs_util::read_json(&root.join("messages.json"))
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let snapshot_entries = crate::snapshots::entries(root);
+    let end_by_commit: std::collections::HashMap<String, String> = snapshot_entries
+        .iter()
+        .filter_map(|e| {
+            Some((
+                e.get("commit")?.as_str()?.to_string(),
+                e.get("end")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let snapshots = crate::session::load_config(root)
+        .ok()
+        .and_then(|c| c.get("workdir").and_then(Value::as_str).map(str::to_string))
+        .and_then(|w| crate::snapshots::Snapshots::new(root, Path::new(&w)).ok());
+    for message in messages.iter().rev() {
+        if message.get("kind").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(id) = message.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(commit) = message.get("commit").and_then(Value::as_str) else {
+            continue;
+        };
+        let text = message
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let preview = text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(60)
+            .collect::<String>();
+        let files = end_by_commit.get(commit).and_then(|end| {
+            snapshots.as_ref().and_then(|s| {
+                s.changes_between(commit, end).ok().map(|changes| {
+                    changes
+                        .into_iter()
+                        .map(|(_, p)| p)
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+            })
+        });
+        let files = if files.as_deref().is_some_and(|f| !f.is_empty()) {
+            files.unwrap()
+        } else if end_by_commit.contains_key(commit) {
+            "no owned file changes".into()
+        } else {
+            "files not yet bounded".into()
+        };
+        let short = &id[..id.len().min(8)];
+        for (suffix, label, restore) in [
+            ("conversation", "conversation only", false),
+            ("files", "conversation + files", true),
+        ] {
+            let key = format!("{short} {label}");
+            rows.push((key.clone(), format!("{preview} · {files}")));
+            targets.insert(
+                key,
+                RewindTarget {
+                    message_id: id.to_string(),
+                    commit: commit.to_string(),
+                    restore_files: restore,
+                },
+            );
+            let _ = suffix;
+        }
+    }
+    ActivePicker {
+        picker: super::picker::Picker::new("Rewind — type to filter", rows),
+        action: PickerAction::Rewind(targets),
+    }
+}
+
 fn picker_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
     let width = (area.width * 3 / 4).max(40).min(area.width);
     let height = (area.height * 2 / 3).max(10).min(area.height);
@@ -407,6 +502,44 @@ fn apply_picker_choice(
             input.cursor = input.text.len();
             *status = "command prepared".into();
         }
+        PickerAction::Rewind(targets) => {
+            let Some(target) = targets.get(&choice).cloned() else {
+                *status = "rewind checkpoint not found".into();
+                return;
+            };
+            if target.restore_files {
+                let restored = crate::session::load_config(root)
+                    .ok()
+                    .and_then(|c| c.get("workdir").and_then(Value::as_str).map(str::to_string))
+                    .and_then(|w| crate::snapshots::Snapshots::new(root, Path::new(&w)).ok())
+                    .map(|s| s.rewind_to(&target.commit));
+                match restored {
+                    Some(Ok(paths)) => {
+                        *status = format!("restored {} owned file changes", paths.len());
+                    }
+                    Some(Err(e)) => {
+                        *status = format!("file rewind refused; conversation left unchanged: {e}");
+                        return;
+                    }
+                    None => {
+                        *status = "file rewind unavailable; conversation left unchanged".into();
+                        return;
+                    }
+                }
+            }
+            match crate::session::rewind_conversation(root, &target.message_id) {
+                Ok(text) => {
+                    input.text = text.clone();
+                    input.cursor = input.text.len();
+                    input.history_pos = None;
+                    *status = format!(
+                        "rewound before “{}”; edit it or send it again",
+                        text.lines().next().unwrap_or("")
+                    );
+                }
+                Err(e) => *status = format!("rewind failed: {e}"),
+            }
+        }
     }
 }
 
@@ -440,6 +573,7 @@ async fn run_turn(
             agent.append_user(&text);
         } else if append_user {
             use base64::Engine;
+            let mut stored_images = Vec::new();
             for image in &images {
                 if let Some(url) = image.get("image_url").and_then(Value::as_str)
                     && let Some((meta, data)) = url.split_once(',')
@@ -447,13 +581,16 @@ async fn run_turn(
                         .strip_prefix("data:")
                         .and_then(|m| m.strip_suffix(";base64"))
                     && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data)
+                    && let Ok(path) = crate::export::store_image(&root, mime, &bytes)
                 {
-                    let _ = crate::export::store_image(&root, mime, &bytes);
+                    stored_images.push(
+                        json!({"id":uuid::Uuid::new_v4().to_string(),"path":path,"mime":mime}),
+                    );
                 }
             }
             let mut parts = vec![json!({"type":"input_text","text":text})];
             parts.extend(images);
-            agent.append_user_parts(parts);
+            agent.append_user_parts(parts, stored_images);
         }
         agent.transcript.save(false).map_err(|e| e.to_string())?;
         let tx_events = tx.clone();
@@ -574,54 +711,6 @@ fn open_editor_text(path: &Path, initial: &str) -> Result<String> {
         }
     }
     Ok(std::fs::read_to_string(path).unwrap_or_default())
-}
-
-fn rewind_latest(root: &Path, input: &mut Input) -> Result<String> {
-    let mut transcript = crate::transcript::Transcript::new(root);
-    transcript.load_initial()?;
-    let path = root.join("messages.json");
-    let mut messages = crate::fs_util::read_json(&path)?.unwrap_or_else(|| json!([]));
-    let Some(arr) = messages.as_array() else {
-        anyhow::bail!("messages.json is not an array");
-    };
-    let Some((pos, record)) = arr
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, e)| e.get("kind").and_then(Value::as_str) == Some("user"))
-    else {
-        anyhow::bail!("nothing to rewind yet");
-    };
-    let text = record
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let cut = record
-        .get("items")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or_else(|| {
-            transcript
-                .items
-                .iter()
-                .rposition(|item| {
-                    item.get("role").and_then(Value::as_str) == Some("user")
-                        && crate::providers::plain(item.get("content").unwrap_or(&Value::Null))
-                            .contains(&text)
-                })
-                .unwrap_or(transcript.items.len())
-        });
-    transcript.items.truncate(cut.min(transcript.items.len()));
-    transcript.save(true)?;
-    if let Some(a) = messages.as_array_mut() {
-        a.truncate(pos);
-    }
-    crate::fs_util::atomic_write_json(&path, &messages)?;
-    input.text = text.clone();
-    input.cursor = input.text.len();
-    input.history_pos = None;
-    Ok(text)
 }
 
 pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
@@ -809,9 +898,12 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             (KeyCode::Esc, _) => {
                                 let now = Instant::now();
                                 if last_esc.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500)) {
-                                    match rewind_latest(&current_root, &mut input) {
-                                        Ok(text) => status = format!("rewound before “{}”; edit it or send it again", text.lines().next().unwrap_or("")),
-                                        Err(e) => status = e.to_string(),
+                                    let picker = rewind_picker(&current_root);
+                                    if picker.picker.items.is_empty() {
+                                        status = "no rewind checkpoints yet".into();
+                                    } else {
+                                        active_picker = Some(picker);
+                                        status = "choose a rewind point".into();
                                     }
                                     last_esc = None;
                                 } else {

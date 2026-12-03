@@ -1113,9 +1113,11 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             let help_visible = help_open && !menu_visible;
             let help_height = if help_visible { 7 } else { 0 };
 
-            // ---- activity area rows while busy
+            // ---- activity area rows while busy; Ctrl+O expands the tail inline even when idle
             let busy = running;
-            let tail_lines: Vec<String> = if busy { live_tail_lines(&latest_tool, 4) } else { Vec::new() };
+            let expanded = tail_view.is_some();
+            let tail_cap = if expanded { 12 } else { 4 };
+            let tail_lines: Vec<String> = if busy || expanded { live_tail_lines(&latest_tool, tail_cap) } else { Vec::new() };
             let queued_count = steer_inbox.lock().map(|q| q.len()).unwrap_or(0);
             let mut activity_height = 0u16;
             if busy {
@@ -1124,6 +1126,8 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                     activity_height += 1 + tail_lines.len() as u16;
                 }
                 activity_height += queued_count.min(3) as u16;
+            } else if expanded && latest_tool.is_some() {
+                activity_height = 1 + tail_lines.len() as u16; // command line + expanded tail
             }
             if edit_flash.is_some() {
                 activity_height += 1;
@@ -1157,7 +1161,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             }
 
             // ---- (b) activity / working area
-            if busy || edit_flash.is_some() {
+            if busy || edit_flash.is_some() || expanded {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -1230,6 +1234,22 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 Span::styled("│  ", rule_style),
                                 Span::styled("↳ ", accent),
                                 Span::styled(format!("{}{note}", layout_fit(firstline, (width as usize).saturating_sub(8 + note.len()).max(12))), dim),
+                            ]));
+                        }
+                    }
+                }
+                if expanded && !busy {
+                    if let Some((_, ref command)) = latest_tool {
+                        let first = command.lines().next().unwrap_or("");
+                        lines.push(Line::from(vec![
+                            Span::styled("│  ", rule_style),
+                            Span::styled("$ ", Style::default().fg(pal.color("shell"))),
+                            Span::raw(layout_fit(first, (width as usize).saturating_sub(8).max(12))),
+                        ]));
+                        for line in &tail_lines {
+                            lines.push(Line::from(vec![
+                                Span::styled("│    ", rule_style),
+                                Span::styled(layout_fit(line, (width as usize).saturating_sub(8).max(12)), dim),
                             ]));
                         }
                     }

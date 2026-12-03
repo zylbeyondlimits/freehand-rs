@@ -611,3 +611,16 @@ fn snapshot_rewind_refuses_external_conflicts_without_restoring() {
         "external edit"
     );
 }
+
+#[test]
+fn export_assigns_stable_incrementing_image_numbers_across_messages() {
+    let image = json!({"type":"input_image","image_url":"data:image/png;base64,AAAA"});
+    let items = vec![
+        json!({"role":"user","content":[image.clone()]}),
+        json!({"role":"assistant","content":"one"}),
+        json!({"role":"user","content":[image]}),
+    ];
+    let md = freehand::export::markdown(&items, "images");
+    assert!(md.contains("[Image #1]"), "{md}");
+    assert!(md.contains("[Image #2]"), "{md}");
+}

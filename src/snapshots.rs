@@ -513,11 +513,13 @@ pub fn finish_for(root: &Path) -> Result<()> {
         .to_string();
     let snapshots = Snapshots::new(root, Path::new(&workdir))?;
     snapshots.finish(None)?;
-    if let Some(end) = entries(root)
-        .last()
-        .and_then(|e| e.get("end").and_then(Value::as_str).map(str::to_string))
+    if let Some(last) = entries(root).last().cloned()
+        && let (Some(end), Some(message_id)) = (
+            last.get("end").and_then(Value::as_str),
+            last.get("message_id").and_then(Value::as_str),
+        )
     {
-        let _ = crate::session::update_last_message(root, "end", json!(end));
+        let _ = crate::session::update_message(root, message_id, "end", json!(end));
     }
     Ok(())
 }

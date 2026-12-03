@@ -136,6 +136,20 @@ pub fn last_message_id(root: &Path) -> Option<String> {
         .and_then(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
 }
 
+pub fn update_message(root: &Path, id: &str, key: &str, value: Value) -> Result<()> {
+    let path = root.join("messages.json");
+    if let Some(mut messages) = fs_util::read_json(&path)?
+        && let Some(entry) = messages.as_array_mut().and_then(|a| {
+            a.iter_mut()
+                .find(|m| m.get("id").and_then(Value::as_str) == Some(id))
+        })
+    {
+        entry[key] = value;
+        fs_util::atomic_write_json(&path, &messages)?;
+    }
+    Ok(())
+}
+
 pub const TITLE_PROMPT: &str = "You name conversations. Given the start of one, reply with a title for it and nothing else: at most six words, in the language the person writes in, without quotes, Markdown or a full stop. Do not call a tool.";
 
 pub fn clean_title(reply: &str) -> String {

@@ -6,7 +6,7 @@ pub struct Message {
     pub role: String,
     pub text: String,
     pub turn: usize,
-    pub images: Vec<String>,
+    pub images: Vec<(usize, String)>,
 }
 
 fn image_urls(content: &Value) -> Vec<String> {
@@ -47,6 +47,7 @@ fn image_urls(content: &Value) -> Vec<String> {
 pub fn collect(items: &[Value]) -> Vec<Message> {
     let mut out = Vec::new();
     let mut turn = 0usize;
+    let mut next_image = 1usize;
     for it in items {
         match it.get("type").and_then(Value::as_str) {
             Some("function_call") => {
@@ -80,12 +81,21 @@ pub fn collect(items: &[Value]) -> Vec<Message> {
             _ => {
                 let role = it.get("role").and_then(Value::as_str).unwrap_or("user");
                 let text = crate::providers::plain(it.get("content").unwrap_or(&Value::Null));
-                if !text.is_empty() {
+                let image_list = image_urls(it.get("content").unwrap_or(&Value::Null));
+                if !text.is_empty() || !image_list.is_empty() {
+                    let images = image_list
+                        .into_iter()
+                        .map(|url| {
+                            let id = next_image;
+                            next_image += 1;
+                            (id, url)
+                        })
+                        .collect();
                     out.push(Message {
                         role: role.into(),
                         text,
                         turn,
-                        images: image_urls(it.get("content").unwrap_or(&Value::Null)),
+                        images,
                     })
                 }
             }
@@ -124,8 +134,8 @@ pub fn markdown(items: &[Value], title: &str) -> String {
             _ => "User",
         };
         out += &format!("## {label}\n\n{}\n\n", m.text);
-        for (n, _) in m.images.iter().enumerate() {
-            out += &format!("[Image #{}]\n\n", n + 1);
+        for (n, _) in &m.images {
+            out += &format!("[Image #{n}]\n\n");
         }
     }
     out
@@ -145,12 +155,8 @@ pub fn html(items: &[Value], title: &str) -> String {
             esc(&m.role),
             esc(&m.text)
         );
-        for (n, url) in m.images.iter().enumerate() {
-            body += &format!(
-                "<img class=att alt=\"Image #{}\" src=\"{}\">",
-                n + 1,
-                esc(url)
-            );
+        for (n, url) in &m.images {
+            body += &format!("<img class=att alt=\"Image #{n}\" src=\"{}\">", esc(url));
         }
     }
     format!(

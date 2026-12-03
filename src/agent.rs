@@ -538,6 +538,7 @@ impl Agent {
                             || body.contains("content_filter"))
                     {
                         self.queue_note("[harness] The provider's safety classifier refused the previous response. Continue without repeating the refused content.");
+                        self.flush_notes();
                         continue;
                     }
                     if !Self::retryable(&err) || attempt >= max_retries {
@@ -573,14 +574,24 @@ impl Agent {
         }
         let context = compaction::estimate(&json!(self.transcript.items));
         let window = self.config.get("context_window").and_then(Value::as_u64);
-        let cost = if self.cost_usd > 0.0 {
-            format!(" | ${:.4}", self.cost_usd)
-        } else {
-            String::new()
-        };
         let win = window.map(|w| format!(" / {w}")).unwrap_or_default();
         let elapsed = self.started.elapsed().as_secs() / 60;
-        self.provider.add_note(&mut self.transcript.items,&format!("[harness] turn {} | context {}{} tokens | total in {} (cached {}) out {} | {} min elapsed{}",self.turn,context,win,self.usage.input,self.usage.cached,self.usage.output,elapsed,cost));
+        let mut parts = vec![
+            format!("turn {}", self.turn),
+            format!("context {context}{win} tokens"),
+            format!(
+                "total in {} (cached {}) out {}",
+                self.usage.input, self.usage.cached, self.usage.output
+            ),
+        ];
+        if self.cost_usd > 0.0 {
+            parts.push(format!("${:.4}", self.cost_usd));
+        }
+        parts.push(format!("{elapsed} min elapsed"));
+        self.provider.add_note(
+            &mut self.transcript.items,
+            &format!("[harness] {}", parts.join(" | ")),
+        );
     }
 
     async fn execute_call(&mut self, call: &Value, hooks: &HookRunner) -> Value {

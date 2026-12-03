@@ -31,6 +31,10 @@ impl Input {
         self.text.insert(self.cursor, c);
         self.cursor += c.len_utf8()
     }
+    pub fn insert_str(&mut self, text: &str) {
+        self.text.insert_str(self.cursor, text);
+        self.cursor += text.len()
+    }
     pub fn backspace(&mut self) {
         if self.cursor > 0 {
             let prev = self.text[..self.cursor]

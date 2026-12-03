@@ -24,37 +24,97 @@ pub async fn copy_text(text: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn read_capped(path: &std::path::Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() as usize > max_bytes {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
+/// Read a macOS clipboard image as PNG/JPEG bytes without exposing the bytes to shell expansion. Finder file URLs
+/// are accepted when they name an existing image; TIFF is converted through sips and sips must succeed.
 pub fn paste_image(max_bytes: usize) -> Result<Option<(String, Vec<u8>)>> {
     if std::env::consts::OS != "macos" {
         return Ok(None);
     }
-    let script = r#"set theTypes to {"public.png", "public.tiff", "public.jpeg"}
-repeat with t in theTypes
-  try
-    set d to the clipboard as (t as class)
-    return POSIX path of d
-  end try
-end repeat
-return """#;
+    let tmp = tempfile::tempdir()?;
+    for (class, name) in [
+        ("PNGf", "clip.png"),
+        ("JPEG", "clip.jpg"),
+        ("TIFF", "clip.tiff"),
+    ] {
+        let path = tmp.path().join(name);
+        let script = format!(
+            "set f to (open for access POSIX file \"{}\" with write permission)\ntry\nwrite (the clipboard as «class {}») to f\nend try\nclose access f",
+            path.display(),
+            class
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let mut read_path = path.clone();
+        if class == "TIFF" && path.exists() {
+            let png = tmp.path().join("converted.png");
+            let status = std::process::Command::new("sips")
+                .args(["-s", "format", "png"])
+                .arg(&path)
+                .arg("--out")
+                .arg(&png)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            if !status.success() {
+                continue;
+            }
+            read_path = png;
+        }
+        if let Some(bytes) = read_capped(&read_path, max_bytes)
+            && let Some(mime) = image_mime(&bytes)
+        {
+            return Ok(Some((mime.to_string(), bytes)));
+        }
+    }
+    // Finder copies expose a file URL rather than image data.
+    let script = r#"try
+set f to the clipboard as «class furl»
+return POSIX path of f
+on error
+return ""
+end try"#;
     let out = std::process::Command::new("osascript")
         .args(["-e", script])
         .output()?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    // The AppleScript clipboard-as-data path is not directly useful for binary content. Use pngpaste-like conversion
-    // through sips only when a Finder file URL is exposed by common clipboard utilities.
-    if let Ok(img) = std::process::Command::new("sh")
-        .args([
-            "-lc",
-            "command -v pngpaste >/dev/null && pngpaste - 2>/dev/null || true",
-        ])
-        .output()
-        && img.status.success()
-        && !img.stdout.is_empty()
-        && img.stdout.len() <= max_bytes
-    {
-        return Ok(Some(("image/png".into(), img.stdout)));
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !name.is_empty() {
+        let path = std::path::PathBuf::from(name);
+        let lower = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ["png", "jpg", "jpeg", "gif", "webp"].contains(&lower.as_str())
+            && let Some(bytes) = read_capped(&path, max_bytes)
+            && let Some(mime) = image_mime(&bytes)
+        {
+            return Ok(Some((mime.to_string(), bytes)));
+        }
     }
     Ok(None)
 }

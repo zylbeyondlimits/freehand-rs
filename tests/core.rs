@@ -130,6 +130,7 @@ fn missing_workdir_is_an_error() {
     );
 }
 
+#[serial_test::serial]
 #[test]
 fn snapshots_exclude_build_directories_and_reuse_unchanged_commit() {
     let home = tempfile::tempdir().unwrap();
@@ -176,10 +177,6 @@ fn default_environment_filter_removes_key_secret_token() {
 
 #[test]
 fn completed_edited_turn_becomes_last_good() {
-    let home = tempfile::tempdir().unwrap();
-    unsafe {
-        std::env::set_var("FREEHAND_HOME", home.path().join(".freehand"));
-    }
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join(".state")).unwrap();
     let mut t = freehand::transcript::Transcript::new(root.path());

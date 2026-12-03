@@ -14,7 +14,7 @@ use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -87,6 +87,7 @@ async fn run_turn(
     tx: tokio::sync::mpsc::UnboundedSender<AgentMsg>,
     cancel: CancellationToken,
     steer_inbox: crate::providers::SteerInbox,
+    images: Vec<Value>,
 ) {
     let r = async {
         let cfg = crate::session::load_config(&root).map_err(|e| e.to_string())?;
@@ -94,7 +95,13 @@ async fn run_turn(
         let mut agent = crate::agent::Agent::new(&root, cfg, true, Some(events), cancel)
             .map_err(|e| e.to_string())?;
         agent.steer_inbox = steer_inbox;
-        agent.append_user(&text);
+        if images.is_empty() {
+            agent.append_user(&text);
+        } else {
+            let mut parts = vec![json!({"type":"input_text","text":text})];
+            parts.extend(images);
+            agent.append_user_parts(parts);
+        }
         agent.transcript.save(false).map_err(|e| e.to_string())?;
         let tx_events = tx.clone();
         let forward = tokio::spawn(async move {
@@ -189,6 +196,8 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     ));
     let mut current_root = root.to_path_buf();
     let mut mouse_enabled = mouse;
+    let mut attachments: HashMap<String, Value> = HashMap::new();
+    let mut next_image = 1usize;
     loop {
         guard.terminal.draw(|f| {
             let chunks = Layout::default()
@@ -235,7 +244,18 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             (KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) && input.text.is_empty() && !running => break,
                             (KeyCode::Esc, _) if running => { cancel.cancel(); status = "cancelling…".into(); }
                             (KeyCode::Enter, _) => {
-                                if let Some(text) = input.submit() {
+                                if let Some(mut text) = input.submit() {
+                                    let mut images = Vec::new();
+                                    for (token, part) in attachments.drain() {
+                                        if text.contains(&token) {
+                                            text = text.replace(&token, "");
+                                            images.push(part);
+                                        } else {
+                                            // An edited-out token must not retain bytes in the session.
+                                            drop(part);
+                                        }
+                                    }
+                                    text = text.trim().to_string();
                                     if text.starts_with('/') {
                                         let handled = handle_command(&text, &mut current_root, &mut scroll, &mut status, &mut input, &mut mouse_enabled).await;
                                         if handled == "quit" { break; }
@@ -247,9 +267,9 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                         status = "working…".into();
                                         let tx2 = tx.clone(); let r = current_root.clone(); let c = cancel.clone();
                                         let inbox = steer_inbox.clone();
-                                        tokio::spawn(run_turn(r, text, tx2, c, inbox));
+                                        tokio::spawn(run_turn(r, text, tx2, c, inbox, images));
                                     } else {
-                                        if let Ok(mut q) = steer_inbox.lock() { q.push_back((text.clone(), vec![])); }
+                                        if let Ok(mut q) = steer_inbox.lock() { q.push_back((text.clone(), images.clone())); }
                                         scroll.push(Line::from("[steering input queued]"));
                                     }
                                 }
@@ -260,6 +280,18 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 let _ = open_editor(&path);
                                 enable_raw_mode()?;
                                 execute!(io::stdout(), EnterAlternateScreen)?;
+                            }
+                            (KeyCode::Char('v'), m) if m.contains(KeyModifiers::CONTROL) => {
+                                match crate::clipboard::paste_image(4_000_000) {
+                                    Ok(Some((mime, bytes))) => {
+                                        let token = format!("[Image #{next_image}]");
+                                        next_image += 1;
+                                        attachments.insert(token.clone(), crate::clipboard::image_part(&mime, &bytes));
+                                        input.insert_str(&(token + " "));
+                                    }
+                                    Ok(None) => status = "no image on the clipboard".into(),
+                                    Err(e) => status = format!("clipboard image failed: {e}"),
+                                }
                             }
                             (KeyCode::Char('/'), _) if input.text.is_empty() => { input.insert('/'); }
                             (KeyCode::Char(c), _) => input.insert(c),
@@ -300,7 +332,27 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                         }
                     }
                     Event::Paste(text) => {
-                        for c in text.chars() { input.insert(c); }
+                        let trimmed = text.trim().trim_matches('\'').trim_matches('"').replace("\\ ", " ");
+                        let path = PathBuf::from(&trimmed);
+                        let image_ext = path.extension().and_then(|e| e.to_str()).map(|e| ["png","jpg","jpeg","gif","webp"].contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false);
+                        let mut handled = false;
+                        if text.lines().count() == 1
+                            && image_ext
+                            && path.is_file()
+                            && let Ok(bytes) = std::fs::read(&path)
+                            && bytes.len() <= 4_000_000
+                            && crate::clipboard::image_mime(&bytes).is_some()
+                        {
+                            let mime = crate::clipboard::image_mime(&bytes).unwrap();
+                            let token = format!("[Image #{next_image}]");
+                            next_image += 1;
+                            attachments.insert(token.clone(), crate::clipboard::image_part(mime, &bytes));
+                            input.insert_str(&(token + " "));
+                            handled = true;
+                        }
+                        if !handled {
+                            for c in text.chars() { input.insert(c); }
+                        }
                     }
                     Event::Resize(_, _) => {}
                     _ => {}

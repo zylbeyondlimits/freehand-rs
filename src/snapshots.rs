@@ -54,20 +54,27 @@ impl Snapshots {
     }
     fn ensure(&self) -> Result<()> {
         if !self.repo.join("HEAD").exists() {
-            fs::write(self.repo.join("HEAD"), "ref: refs/heads/main\n")?;
+            for dir in ["objects/info", "objects/pack", "refs/heads", "refs/tags"] {
+                fs::create_dir_all(self.repo.join(dir))?;
+            }
+            fs::write(
+                self.repo.join("HEAD"),
+                "ref: refs/heads/main
+",
+            )?;
             fs::write(
                 self.repo.join("config"),
-                "[core]\n\tbare = true\n\tfsmonitor = false\n\tquotePath = false\n",
+                "[core]
+	bare = true
+	fsmonitor = false
+	quotePath = false
+",
             )?;
         }
         Ok(())
     }
     fn write_index(&self) -> Result<()> {
         self.ensure()?;
-        let excludes = EXCLUDES
-            .iter()
-            .map(|x| format!("--exclude={x}"))
-            .collect::<Vec<_>>();
         let mut args = vec![
             "--git-dir".into(),
             self.repo.to_string_lossy().into_owned(),
@@ -83,8 +90,9 @@ impl Snapshots {
             "--".into(),
             ".".into(),
         ];
-        for e in excludes {
-            args.push(e)
+        // git add has no --exclude option; exclusions are pathspecs and must follow `--`.
+        for e in EXCLUDES {
+            args.push(format!(":(exclude){e}"));
         }
         let out = Command::new("git")
             .args(&args)
@@ -106,6 +114,33 @@ impl Snapshots {
         let tree = String::from_utf8_lossy(&tree.stdout).trim().to_string();
         if tree.is_empty() {
             return Ok(None);
+        }
+        let head_tree = Command::new("git")
+            .args([
+                "--git-dir",
+                &self.repo.to_string_lossy(),
+                "rev-parse",
+                "--verify",
+                "HEAD^{tree}",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let parent_commit = Command::new("git")
+            .args([
+                "--git-dir",
+                &self.repo.to_string_lossy(),
+                "rev-parse",
+                "--verify",
+                "HEAD",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        if head_tree.as_deref() == Some(tree.as_str()) {
+            return Ok(parent_commit);
         }
         let parent = Command::new("git")
             .args([

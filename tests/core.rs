@@ -129,3 +129,22 @@ fn missing_workdir_is_an_error() {
         .is_err()
     );
 }
+
+#[test]
+fn snapshots_exclude_build_directories_and_reuse_unchanged_commit() {
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("FREEHAND_HOME", home.path().join(".freehand"));
+    }
+    let session = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(work.path().join("target")).unwrap();
+    std::fs::write(work.path().join("target/generated.o"), b"binary").unwrap();
+    std::fs::write(work.path().join("src.txt"), b"source").unwrap();
+    let snap = freehand::snapshots::Snapshots::new(session.path(), work.path()).unwrap();
+    let first = snap.snapshot("test").unwrap().unwrap();
+    let diff = snap.diff().unwrap();
+    assert!(!diff.contains("generated.o"), "{diff}");
+    let second = snap.snapshot("test2").unwrap().unwrap();
+    assert_eq!(first, second);
+}

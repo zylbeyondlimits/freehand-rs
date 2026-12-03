@@ -197,7 +197,9 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut current_root = root.to_path_buf();
     let mut mouse_enabled = mouse;
     let mut attachments: HashMap<String, Value> = HashMap::new();
+    let mut pastes: HashMap<String, String> = HashMap::new();
     let mut next_image = 1usize;
+    let mut next_paste = 1usize;
     loop {
         guard.terminal.draw(|f| {
             let chunks = Layout::default()
@@ -245,6 +247,14 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             (KeyCode::Esc, _) if running => { cancel.cancel(); status = "cancelling…".into(); }
                             (KeyCode::Enter, _) => {
                                 if let Some(mut text) = input.submit() {
+                                    for (token, body) in pastes.drain() {
+                                        if text.contains(&token) {
+                                            text = text.replace(&token, &body);
+                                        }
+                                    }
+                                    if let Some(last) = input.history.last_mut() {
+                                        *last = text.clone();
+                                    }
                                     let mut images = Vec::new();
                                     for (token, part) in attachments.drain() {
                                         if text.contains(&token) {
@@ -351,7 +361,15 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             handled = true;
                         }
                         if !handled {
-                            for c in text.chars() { input.insert(c); }
+                            let lines = text.lines().count();
+                            if text.len() > 1500 || lines > 20 {
+                                let token = format!("[Pasted text #{next_paste} +{lines} lines]");
+                                next_paste += 1;
+                                pastes.insert(token.clone(), text);
+                                input.insert_str(&(token + " "));
+                            } else {
+                                for c in text.chars() { input.insert(c); }
+                            }
                         }
                     }
                     Event::Resize(_, _) => {}

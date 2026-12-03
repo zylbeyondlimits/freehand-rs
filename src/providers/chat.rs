@@ -547,10 +547,18 @@ impl Provider for ChatProvider {
             .and_then(|a| a.first())
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let message = choice
-            .get("message")
-            .cloned()
-            .unwrap_or_else(|| json!({"role":"assistant","content":""}));
+        let message = if resp.get("output").and_then(Value::as_array).is_some() {
+            resp.get("output")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .cloned()
+                .unwrap_or_else(|| json!({"role":"assistant","content":""}))
+        } else {
+            choice
+                .get("message")
+                .cloned()
+                .unwrap_or_else(|| json!({"role":"assistant","content":""}))
+        };
         let mut m = message.clone();
         if !keep_reasoning && let Some(obj) = m.as_object_mut() {
             obj.remove("reasoning_content");

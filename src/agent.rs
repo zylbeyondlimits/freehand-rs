@@ -523,6 +523,9 @@ impl Agent {
                             self.status = "error".into();
                             anyhow::bail!("HTTP {status}: {}", err.body());
                         }
+                        // Recovery feedback must become part of the immediate retry request; merely queueing it
+                        // would leave it invisible until the next outer turn.
+                        self.flush_notes();
                         continue;
                     }
                     if let ProviderError::StreamFailure { code, body, .. } = &err

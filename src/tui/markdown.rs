@@ -125,6 +125,72 @@ impl Renderer {
     }
 }
 
+use std::sync::RwLock;
+
+/// The active palette's syntax roles, installed by the TUI on startup and on /theme changes.
+/// Keys are the base16-ocean semantic colors syntect emits; values are our palette hexes.
+static ROLES: RwLock<Option<Vec<((u8, u8, u8), (u8, u8, u8), bool)>>> = RwLock::new(None);
+
+fn hex_rgb(hex: &str) -> (u8, u8, u8) {
+    let h = hex.trim_start_matches('#');
+    (
+        u8::from_str_radix(h.get(0..2).unwrap_or("00"), 16).unwrap_or(0),
+        u8::from_str_radix(h.get(2..4).unwrap_or("00"), 16).unwrap_or(0),
+        u8::from_str_radix(h.get(4..6).unwrap_or("00"), 16).unwrap_or(0),
+    )
+}
+
+/// Map base16-ocean's semantic colors onto the active palette roles (style.py syntax_theme):
+/// comments -> dim italic, keywords -> accent, strings -> str, numbers -> num,
+/// functions/types -> code, errors -> err. Italic flags mark comment-mapped spans.
+pub fn set_palette(pal: &super::palette::Palette) {
+    let pairs: Vec<(&str, &str, bool)> = vec![
+        ("#65737e", &pal.dim, true),   // comments (base03)
+        ("#b48ead", &pal.accent, false), // keywords (base0E)
+        ("#a3be8c", &pal.str_, false), // strings (base0B)
+        ("#d08770", &pal.num, false),  // numbers/constants (base09)
+        ("#8fa1b3", &pal.code, false), // functions/types (base0D)
+        ("#bf616a", &pal.err, false),  // errors/deletions (base08)
+        ("#ebcb8b", &pal.num, false),  // yellow constants (base0A)
+        ("#96b5b4", &pal.code, false), // cyan operators/types (base0C)
+        ("#4f5b66", &pal.dim, true),   // secondary comment gray (base02)
+        ("#c0c5ce", &pal.text, false), // plain foreground (base05)
+        ("#a7adba", &pal.text, false), // secondary foreground (base04)
+        ("#ab7967", &pal.num, false),  // brown constants (base0F)
+    ];
+    let mapped = pairs
+        .iter()
+        .map(|(from, to, italic)| (hex_rgb(from), hex_rgb(to), *italic))
+        .collect();
+    if let Ok(mut slot) = ROLES.write() {
+        *slot = Some(mapped);
+    }
+}
+
+fn remap(r: u8, g: u8, b: u8) -> ((u8, u8, u8), bool) {
+    if let Ok(slot) = ROLES.read()
+        && let Some(map) = slot.as_ref()
+    {
+        // nearest-entry match tolerates syntect's slight theme variations
+        let mut best: Option<&((u8, u8, u8), (u8, u8, u8), bool)> = None;
+        let mut best_d = i64::MAX;
+        for entry in map.iter() {
+            let (fr, fg, fb) = entry.0;
+            let d = (r as i64 - fr as i64).pow(2) + (g as i64 - fg as i64).pow(2) + (b as i64 - fb as i64).pow(2);
+            if d < best_d {
+                best_d = d;
+                best = Some(entry);
+            }
+        }
+        if let Some(entry) = best
+            && best_d < 1600
+        {
+            return (entry.1, entry.2);
+        }
+    }
+    ((r, g, b), false)
+}
+
 fn highlight_code(code: &str, lang: &str) -> Vec<Line<'static>> {
     let syntaxes = SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines);
     let themes = THEMES.get_or_init(ThemeSet::load_defaults);
@@ -150,14 +216,13 @@ fn highlight_code(code: &str, lang: &str) -> Vec<Line<'static>> {
                 parts
                     .into_iter()
                     .map(|(style, text)| {
-                        Span::styled(
-                            text.to_string(),
-                            Style::default().fg(Color::Rgb(
-                                style.foreground.r,
-                                style.foreground.g,
-                                style.foreground.b,
-                            )),
-                        )
+                        let ((r, g, b), italic) =
+                            remap(style.foreground.r, style.foreground.g, style.foreground.b);
+                        let mut st = Style::default().fg(Color::Rgb(r, g, b));
+                        if italic {
+                            st = st.add_modifier(Modifier::ITALIC);
+                        }
+                        Span::styled(text.to_string(), st)
                     })
                     .collect::<Vec<_>>(),
             )),

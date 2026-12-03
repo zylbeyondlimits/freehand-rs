@@ -498,6 +498,7 @@ fn apply_picker_choice(
     input: &mut Input,
     status: &mut String,
     scroll: &mut Scrollback,
+    theme: &mut super::palette::Palette,
 ) {
     let Some(choice) = active.picker.choose() else {
         *status = "no selection".into();
@@ -524,7 +525,9 @@ fn apply_picker_choice(
         }
         PickerAction::Theme => {
             let _ = crate::config::save_setting("theme", json!(choice));
-            *status = format!("theme preference saved: {choice}; restart to repaint fully");
+            *theme = super::theme::forza(&Some(choice.clone()));
+            super::markdown::set_palette(theme);
+            *status = format!("theme: {choice}");
         }
         PickerAction::Skills => {
             input.text = format!("/{choice} ");
@@ -879,7 +882,8 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let _session_guard = crate::session::lock(root)
         .map_err(|e| anyhow::anyhow!("session is already in use: {e}"))?;
     let mut guard = TerminalGuard::new(mouse)?;
-    let theme = theme::detect_nonblocking();
+    let mut theme = theme::detect_nonblocking();
+    super::markdown::set_palette(&theme);
     let mut events = Some(EventStream::new());
     let workdir = crate::session::load_config(root)
         .ok()
@@ -1372,7 +1376,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 }
                                 KeyCode::Enter => {
                                     if let Some(active) = active_picker.take() {
-                                        apply_picker_choice(active, &mut current_root, &mut input, &mut status, &mut scroll);
+                                        apply_picker_choice(active, &mut current_root, &mut input, &mut status, &mut scroll, &mut theme);
                                     }
                                 }
                                 KeyCode::Up => active_picker.as_mut().unwrap().picker.move_up(),

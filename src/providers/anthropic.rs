@@ -12,7 +12,15 @@ fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| reqwest::Client::builder().build().expect("reqwest client"))
 }
 
-const NO_ADAPTIVE_THINKING: &[&str] = &["claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5"];
+const NO_ADAPTIVE_THINKING: &[&str] = &[
+    "claude-haiku-4-5",
+    "claude-sonnet-4-5",
+    "claude-opus-4-5",
+    "claude-opus-4-1",
+    "claude-opus-4-0",
+    "claude-sonnet-4-0",
+    "claude-3",
+];
 
 fn adaptive(model: &str) -> bool {
     let low = model.to_ascii_lowercase();
@@ -21,14 +29,6 @@ fn adaptive(model: &str) -> bool {
 
 fn max_tokens(model: &str) -> u64 {
     if adaptive(model) { 128000 } else { 64000 }
-}
-
-fn effort_supported(model: &str, effort: &str) -> bool {
-    if matches!(effort, "none" | "off") {
-        return true;
-    }
-    model.to_ascii_lowercase().starts_with("claude-opus-4-6")
-        || !model.to_ascii_lowercase().contains("opus-4-6")
 }
 
 impl AnthropicProvider {
@@ -79,17 +79,40 @@ impl AnthropicProvider {
             .get("model")
             .and_then(Value::as_str)
             .unwrap_or("claude-opus-5-5");
+        let mut messages = Self::sendable(&req.items);
+        let system_role = crate::config::base_model(model)
+            .to_ascii_lowercase()
+            .starts_with("claude-opus-5")
+            || crate::config::base_model(model)
+                .to_ascii_lowercase()
+                .starts_with("claude-sonnet-5")
+            || crate::config::base_model(model)
+                .to_ascii_lowercase()
+                .starts_with("claude-haiku-5")
+            || crate::config::base_model(model)
+                .to_ascii_lowercase()
+                .starts_with("claude-fable-5");
+        for i in 0..messages.len() {
+            let valid_system = system_role
+                && (i + 1 == messages.len()
+                    || messages[i + 1].get("role").and_then(Value::as_str) == Some("assistant"));
+            if messages[i].get("role").and_then(Value::as_str) == Some("system") && !valid_system {
+                messages[i]["role"] = json!("user");
+            }
+        }
         let mut body = json!({
             "model": model,
             "max_tokens": cfg.get("max_output_tokens").and_then(Value::as_u64).unwrap_or_else(||max_tokens(model)),
-            "system": [{"type":"text","text":req.prompt,"cache_control":{"type":"ephemeral"}}],
-            "messages": Self::sendable(&req.items),
+            "system": req.prompt,
+            "messages": messages,
+            "tools": [],
+            "cache_control": {"type":"ephemeral"},
             "stream": cfg.get("stream").and_then(Value::as_bool).unwrap_or(true),
         });
         if !req.tools.is_empty() {
             let mut tools = Vec::new();
             for t in &req.tools {
-                let mut x = json!({"name":t.get("name").cloned().unwrap_or(Value::Null),"description":t.get("description").cloned().unwrap_or(Value::Null),"input_schema":t.get("parameters").cloned().unwrap_or_else(||json!({"type":"object","properties":{}})),"cache_control":{"type":"ephemeral"}});
+                let mut x = json!({"name":t.get("name").cloned().unwrap_or(Value::Null),"description":t.get("description").cloned().unwrap_or(Value::Null),"input_schema":t.get("parameters").cloned().unwrap_or_else(||json!({"type":"object","properties":{}})),"eager_input_streaming":true});
                 if let Some(obj) = x.as_object_mut() {
                     obj.retain(|_, v| !v.is_null());
                 }
@@ -104,13 +127,12 @@ impl AnthropicProvider {
             let effort = cfg
                 .get("reasoning_effort")
                 .and_then(Value::as_str)
-                .unwrap_or("high");
-            body["thinking"] = json!({"type":"adaptive","display":"summarized"});
-            if effort_supported(model, effort) && !matches!(effort, "none" | "off") {
-                body["output_config"] = json!({"effort":effort});
-            } else if matches!(effort, "none" | "off") {
-                body["output_config"] = json!({"effort":"low"});
+                .unwrap_or("medium");
+            body["thinking"] = json!({"type":"adaptive"});
+            if cfg.get("reasoning_summary").is_some() {
+                body["thinking"]["display"] = json!("summarized");
             }
+            body["output_config"] = json!({"effort":effort});
         } else {
             if let Some(e) = cfg
                 .get("reasoning_effort")

@@ -119,3 +119,55 @@ fn status_note_format_is_purely_descriptive() {
     );
     assert!(!text.contains("should") && !text.contains("must") && !text.contains("continue"));
 }
+
+#[test]
+fn anthropic_wire_body_matches_native_messages_contract() {
+    let mut req = ProviderRequest {
+        cfg: json!({"provider":"anthropic","model":"claude-opus-5-5","reasoning_effort":"off","reasoning_summary":"auto","stream":true}),
+        items: vec![
+            json!({"role":"user","content":[{"type":"text","text":"hello"}]}),
+            json!({"role":"system","content":"note"}),
+        ],
+        prompt: "prompt".into(),
+        tools: vec![freehand::agent::bash_tool_spec(false)],
+        session_id: "s".into(),
+        token: None,
+        credential_kind: "none".into(),
+        cancel: CancellationToken::new(),
+        stream_tx: None,
+        request_tx: None,
+        request_ends: vec![],
+        steer_inbox: None,
+        steerable_interface: false,
+    };
+    let body = freehand::providers::anthropic::AnthropicProvider::body(&req);
+    assert_eq!(body.get("system").and_then(Value::as_str), Some("prompt"));
+    assert_eq!(
+        body.get("cache_control")
+            .and_then(|c| c.get("type"))
+            .and_then(Value::as_str),
+        Some("ephemeral")
+    );
+    assert_eq!(
+        body.pointer("/tools/0/eager_input_streaming")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        body.pointer("/output_config/effort")
+            .and_then(Value::as_str),
+        Some("off")
+    );
+    assert_eq!(
+        body.pointer("/thinking/display").and_then(Value::as_str),
+        Some("summarized")
+    );
+    assert_eq!(
+        body.pointer("/messages/1/role").and_then(Value::as_str),
+        Some("system")
+    );
+    req.cfg["model"] = json!("claude-sonnet-4-5");
+    let old = freehand::providers::anthropic::AnthropicProvider::body(&req);
+    assert!(old.get("thinking").is_none());
+    assert_eq!(old.get("max_tokens").and_then(Value::as_u64), Some(64000));
+}

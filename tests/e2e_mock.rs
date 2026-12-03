@@ -169,3 +169,100 @@ fn headless_json_multiturn_transcript_edit_and_trace_verify() {
             .all(|t| t.get("name").and_then(Value::as_str) == Some("bash"))
     );
 }
+
+fn sse_response_items(items: &[Value]) -> String {
+    let mut out = String::new();
+    for item in items {
+        let item_event = json!({"type":"response.output_item.done","output_index":0,"item":item});
+        out += &format!(
+            "event: response.output_item.done\ndata: {}\n\n",
+            serde_json::to_string(&item_event).unwrap()
+        );
+    }
+    let final_response = json!({"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":2}}});
+    out += &format!(
+        "event: response.completed\ndata: {}\n\n",
+        serde_json::to_string(&final_response).unwrap()
+    );
+    out
+}
+
+#[tokio::test]
+async fn parallel_bash_calls_complete_together_and_checkpoint_each_result() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for n in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let read = stream.read(&mut tmp).unwrap();
+                assert!(read > 0);
+                buf.extend_from_slice(&tmp[..read]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let len = headers
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("content-length:")
+                        .or_else(|| l.strip_prefix("Content-Length:"))
+                })
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while buf.len() < header_end + len {
+                let read = stream.read(&mut tmp).unwrap();
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..read]);
+            }
+            let payload = if n == 0 {
+                let mk = |id: &str, label: &str| json!({"type":"function_call","call_id":id,"name":"bash","arguments":serde_json::to_string(&json!({"command":format!("sleep 2; echo {label}"),"timeout_s":8})).unwrap()});
+                sse_response_items(&[mk("call_a", "alpha"), mk("call_b", "beta")])
+            } else {
+                sse_response_items(&[
+                    json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}),
+                ])
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("FREEHAND_HOME", home.path().join(".freehand"));
+    }
+    let cwd = tempfile::tempdir().unwrap();
+    let root = freehand::session::create(cwd.path(), "run two sleeps", false, &json!({"provider":"openai-responses","api_base":format!("http://127.0.0.1:{port}/v1"),"auth":"none","model":"gpt-6.1-sol"})).unwrap();
+    let cfg = freehand::fs_util::read_json(&root.join("config.json"))
+        .unwrap()
+        .unwrap();
+    let mut agent = freehand::agent::Agent::new(
+        &root,
+        cfg,
+        false,
+        None,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let reply = agent.run(Some(4)).await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(reply, "done");
+    assert!(
+        elapsed.as_secs_f64() < 3.5,
+        "parallel calls took {elapsed:?}"
+    );
+    server.join().unwrap();
+    let text = serde_json::to_string(&agent.transcript.items).unwrap();
+    assert!(text.contains("alpha"));
+    assert!(text.contains("beta"));
+}

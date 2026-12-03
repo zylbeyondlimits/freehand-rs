@@ -8,6 +8,7 @@ use crate::{
     transcript::Transcript,
 };
 use anyhow::Result;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -117,6 +118,15 @@ pub struct Agent {
     pub started: Instant,
     pub last_reply: String,
     pub status: String,
+}
+
+struct PreparedCall {
+    call_id: String,
+    command: String,
+    timeout: u64,
+    workdir: PathBuf,
+    outpath: PathBuf,
+    env: std::collections::HashMap<String, String>,
 }
 
 impl Agent {
@@ -632,21 +642,29 @@ impl Agent {
         );
     }
 
-    async fn execute_call(&mut self, call: &Value, hooks: &HookRunner) -> Value {
+    fn prepare_call(
+        &mut self,
+        call: &Value,
+        hooks: &HookRunner,
+    ) -> std::result::Result<PreparedCall, Value> {
         self.tool_calls += 1;
         let name = call.get("name").and_then(Value::as_str).unwrap_or("bash");
-        let call_id = call.get("call_id").and_then(Value::as_str).unwrap_or("");
+        let call_id = call
+            .get("call_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if name != "bash" {
-            return self.provider.tool_result(
-                call_id,
+            return Err(self.provider.tool_result(
+                &call_id,
                 &format!("[harness] unknown tool `{name}`: only `bash` is available"),
-            );
+            ));
         }
         let (command, timeout, description) = match self.validate_call(call) {
             Ok(v) => v,
             Err(e) => {
                 let out = format!("[harness] invalid bash arguments: {e}");
-                return self.provider.tool_result(call_id, &out);
+                return Err(self.provider.tool_result(&call_id, &out));
             }
         };
         self.emit(json!({"type":"tool_start","name":"bash","args":{"command":command,"timeout_s":timeout,"description":description}}));
@@ -658,14 +676,13 @@ impl Agent {
                 pre.reason.unwrap_or_default()
             );
             self.emit(json!({"type":"tool_end","name":"bash","result":result}));
-            return self.provider.tool_result(call_id, &result);
+            return Err(self.provider.tool_result(&call_id, &result));
         }
-        let n = self.tool_calls;
         let outpath = self
             .root
             .join("log")
             .join("outputs")
-            .join(format!("t{:03}_c{}.txt", self.turn, n));
+            .join(format!("t{:03}_c{}.txt", self.turn, self.tool_calls));
         let mut env = std::env::vars().collect::<std::collections::HashMap<_, _>>();
         env.insert(
             "FREEHAND_HOME".into(),
@@ -676,19 +693,26 @@ impl Agent {
             self.root.to_string_lossy().into_owned(),
         );
         let env = bash::filter_env(&env, self.config.get("shell_environment_policy"));
-        let outcome = bash::execute_async(
-            command.clone(),
+        Ok(PreparedCall {
+            call_id,
+            command,
             timeout,
-            self.workdir(),
+            workdir: self.workdir(),
             outpath,
             env,
-            self.cancel.clone(),
-        )
-        .await;
+        })
+    }
+
+    fn finish_call(
+        &mut self,
+        prepared: &PreparedCall,
+        outcome: Result<bash::BashOutcome>,
+        hooks: &HookRunner,
+    ) -> Value {
         let text = match outcome {
             Ok(o) => {
                 let body = if o.killed {
-                    format!("{}[killed after {}s]", o.output, timeout)
+                    format!("{}[killed after {}s]", o.output, prepared.timeout)
                 } else {
                     format!("{}[exit {}, {:.1}s]", o.output, o.exit_code, o.duration_s)
                 };
@@ -703,11 +727,51 @@ impl Agent {
         };
         hooks.run(
             "post_bash",
-            json!({"command":command,"output":text}),
+            json!({"command":prepared.command,"output":text}),
             Some(&self.cancel),
         );
         self.emit(json!({"type":"tool_end","name":"bash","result":text}));
-        self.provider.tool_result(call_id, &text)
+        self.provider.tool_result(&prepared.call_id, &text)
+    }
+
+    async fn execute_calls_parallel(&mut self, calls: &[Value], hooks: &HookRunner) -> Result<()> {
+        let mut prepared = Vec::new();
+        for call in calls.iter() {
+            match self.prepare_call(call, hooks) {
+                Err(result) => {
+                    self.transcript.items.push(result);
+                    let _ = self.transcript.save(false);
+                }
+                Ok(p) => prepared.push(p),
+            }
+        }
+        let mut futures = futures_util::stream::FuturesUnordered::new();
+        for p in prepared {
+            let cancel = self.cancel.clone();
+            futures.push(async move {
+                let outcome = bash::execute_async(
+                    p.command.clone(),
+                    p.timeout,
+                    p.workdir.clone(),
+                    p.outpath.clone(),
+                    p.env.clone(),
+                    cancel,
+                )
+                .await;
+                (p, outcome)
+            });
+        }
+        while let Some((p, outcome)) = futures.next().await {
+            let result_item = self.finish_call(&p, outcome, hooks);
+            self.transcript.items.push(result_item);
+            if let Some(edit) = self.transcript.load_if_edited()? {
+                self.emit(json!({"type":"context_edit","before":edit.before,"after":edit.after,"tail":edit.tail,"bytes_before":edit.bytes_before,"bytes_after":edit.bytes_after,"error":edit.error}));
+            }
+            // Checkpoint after each completed tool call, not only after the whole parallel batch.
+            let _ = self.transcript.save(false);
+            self.flush_notes();
+        }
+        Ok(())
     }
 
     pub async fn run(&mut self, max_turns: Option<usize>) -> Result<String> {
@@ -789,17 +853,7 @@ impl Agent {
                 }
                 empty_streak=0;
                 let insert_at=self.transcript.items.len();
-                for c in &calls {
-                    if self.cancel.is_cancelled(){self.status="cancelled".into();anyhow::bail!("cancelled")}
-                    let result_item=self.execute_call(c,&hooks).await;
-                    self.transcript.items.push(result_item);
-                    if let Some(edit)=self.transcript.load_if_edited()? {
-                        self.emit(json!({"type":"context_edit","before":edit.before,"after":edit.after,"tail":edit.tail,"bytes_before":edit.bytes_before,"bytes_after":edit.bytes_after,"error":edit.error}));
-                    }
-                    // Checkpoint after each completed tool call, not only after the whole turn.
-                    let _=self.transcript.save(false);
-                    self.flush_notes();
-                }
+                self.execute_calls_parallel(&calls,&hooks).await?;
                 if self.provider.name()==providers::ANTHROPIC {
                     // Anthropic requires parallel tool results to be grouped into one user message.
                     let new_items=self.transcript.items.split_off(insert_at);

@@ -61,16 +61,22 @@ pub fn collect(items: &[Value]) -> Vec<Message> {
                     images: vec![],
                 })
             }
-            Some("function_call_output") => out.push(Message {
-                role: "tool-result".into(),
-                text: it
+            Some("function_call_output") => {
+                let embedded = it
                     .get("output")
                     .and_then(Value::as_str)
                     .unwrap_or("")
-                    .to_string(),
-                turn,
-                images: vec![],
-            }),
+                    .to_string();
+                let text = full_output_path(&embedded)
+                    .and_then(|p| bash_output_capped(&p).ok())
+                    .unwrap_or(embedded);
+                out.push(Message {
+                    role: "tool-result".into(),
+                    text,
+                    turn,
+                    images: vec![],
+                })
+            }
             _ => {
                 let role = it.get("role").and_then(Value::as_str).unwrap_or("user");
                 let text = crate::providers::plain(it.get("content").unwrap_or(&Value::Null));
@@ -86,6 +92,26 @@ pub fn collect(items: &[Value]) -> Vec<Message> {
         }
     }
     out
+}
+
+fn full_output_path(text: &str) -> Option<PathBuf> {
+    let marker = "; full output: ";
+    let start = text.find(marker)? + marker.len();
+    let end = text[start..].find(']')? + start;
+    Some(PathBuf::from(text[start..end].trim()))
+}
+
+/// Read at most 32 KiB from each end of a bash output capture. Export must never read a multi-hundred-megabyte
+/// output file into memory; vanished files and invalid UTF-8 are non-fatal.
+pub fn bash_output_capped(path: &Path) -> std::io::Result<String> {
+    let raw = crate::bash::read_bounded_head_tail(path, 32 * 1024)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let text = String::from_utf8_lossy(&raw).replace('\0', "");
+    Ok(text
+        .split_once('\n')
+        .map(|(_, rest)| rest)
+        .unwrap_or("")
+        .to_string())
 }
 
 pub fn markdown(items: &[Value], title: &str) -> String {

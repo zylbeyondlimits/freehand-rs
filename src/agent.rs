@@ -739,7 +739,7 @@ impl Agent {
                 return Err(self.provider.tool_result(&call_id, &out));
             }
         };
-        self.emit(json!({"type":"tool_start","name":"bash","args":{"command":command,"timeout_s":timeout,"description":description}}));
+        self.emit(json!({"type":"tool_start","name":"bash","args":{"command":command,"timeout_s":timeout,"description":description},"output_path":self.root.join("log").join("outputs").join(format!("t{:03}_c{}.txt", self.turn, self.tool_calls))}));
         let payload = json!({"command":command,"timeout_s":timeout,"description":description});
         let pre = hooks.run("pre_bash", payload.clone(), Some(&self.cancel));
         if pre.blocked {
@@ -802,7 +802,9 @@ impl Agent {
             json!({"command":prepared.command,"output":text}),
             Some(&self.cancel),
         );
-        self.emit(json!({"type":"tool_end","name":"bash","result":text}));
+        self.emit(
+            json!({"type":"tool_end","name":"bash","result":text,"output_path":prepared.outpath}),
+        );
         self.provider.tool_result(&prepared.call_id, &text)
     }
 

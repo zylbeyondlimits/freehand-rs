@@ -362,3 +362,38 @@ fn compaction_handles_missing_and_null_tool_call_ids() {
     assert!(calls.is_empty() && results.is_empty());
     assert_eq!(freehand::compaction::choose_split(&items, 1000), 2);
 }
+
+#[test]
+fn bash_tail_reader_reads_only_bounded_suffix_losslessly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("out.txt");
+    let mut expected = String::from("$ printf x\n");
+    expected.push_str(&"a".repeat(100_000));
+    expected.push_str("tail-end");
+    std::fs::write(&path, &expected).unwrap();
+    let tail = freehand::bash::read_tail_bounded(&path, 64 * 1024).unwrap();
+    assert!(tail.len() <= 64 * 1024 + 8);
+    assert!(tail.ends_with("tail-end"));
+    assert!(!tail.starts_with("$ printf"));
+    assert!(freehand::bash::read_tail_bounded(&tmp.path().join("missing"), 1024).is_err());
+}
+
+#[test]
+fn export_reads_full_output_files_with_a_hard_size_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("t001_c1.txt");
+    let mut output = String::from("$ seq 1 100000\n");
+    output.push_str(&"x".repeat(200_000));
+    output.push_str("final-output-line");
+    std::fs::write(&path, output).unwrap();
+    let item = json!({"type":"function_call_output","output":format!("prefix …[1 chars truncated; full output: {}]… suffix", path.display())});
+    let messages = freehand::export::collect(&[item]);
+    assert_eq!(messages.len(), 1);
+    assert!(
+        messages[0].text.len() < 70_000,
+        "export read {} bytes",
+        messages[0].text.len()
+    );
+    assert!(messages[0].text.ends_with("final-output-line"));
+    assert!(freehand::export::bash_output_capped(&tmp.path().join("missing")).is_err());
+}

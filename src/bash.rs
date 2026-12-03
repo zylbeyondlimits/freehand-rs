@@ -286,6 +286,20 @@ pub fn execute(
     })
 }
 
+/// Read only the final `limit` bytes of a capture file. The file may disappear while a command is being cleaned
+/// up; callers receive that IO error rather than a partial synthetic result. UTF-8 is decoded lossily at the tail
+/// boundary and NUL bytes are removed before display.
+pub fn read_tail_bounded(path: &Path, limit: usize) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path)?;
+    let size = f.metadata()?.len();
+    let start = size.saturating_sub(limit as u64);
+    f.seek(SeekFrom::Start(start))?;
+    let mut raw = Vec::with_capacity(limit.min(1024 * 1024));
+    f.read_to_end(&mut raw)?;
+    Ok(String::from_utf8_lossy(&raw).replace('\0', ""))
+}
+
 pub fn read_bounded_head_tail(path: &Path, each: usize) -> Result<Vec<u8>> {
     let mut f = File::open(path)?;
     let size = f.metadata()?.len() as usize;

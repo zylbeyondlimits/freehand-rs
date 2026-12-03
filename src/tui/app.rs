@@ -12,7 +12,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Stdout};
@@ -126,9 +126,64 @@ fn suspend_and_resume(guard: &mut TerminalGuard) -> Result<()> {
     Ok(())
 }
 
+struct ToolTail {
+    path: PathBuf,
+    command: String,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    cache: String,
+}
+
+impl ToolTail {
+    fn new(path: PathBuf, command: String) -> Self {
+        Self {
+            path,
+            command,
+            modified: None,
+            len: 0,
+            cache: String::new(),
+        }
+    }
+    fn refresh(&mut self) {
+        let meta = std::fs::metadata(&self.path).ok();
+        let modified = meta.as_ref().and_then(|m| m.modified().ok());
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        if meta.is_none() {
+            self.cache = "[output file is not available yet]".into();
+            self.modified = None;
+            self.len = 0;
+            return;
+        }
+        if self.modified == modified && self.len == len {
+            return;
+        }
+        self.modified = modified;
+        self.len = len;
+        self.cache = match crate::bash::read_tail_bounded(&self.path, 64 * 1024) {
+            Ok(mut tail) => {
+                if tail.starts_with("$ ")
+                    && let Some((_, rest)) = tail.split_once('\n')
+                {
+                    tail = rest.to_string();
+                }
+                if tail.is_empty() {
+                    "[no output yet]".into()
+                } else {
+                    tail
+                }
+            }
+            Err(e) => format!("[output tail unavailable: {e}]"),
+        };
+    }
+}
+
 enum AgentMsg {
     Line(String),
-    Tool(String),
+    Tool {
+        line: String,
+        path: Option<PathBuf>,
+        command: Option<String>,
+    },
     Done(Result<String, String>),
     Notice(String),
 }
@@ -202,7 +257,20 @@ async fn run_turn(
                 if !line.is_empty() {
                     let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
                     if matches!(kind, "tool_start" | "tool_end") {
-                        let _ = tx_events.send(AgentMsg::Tool(line));
+                        let path = v
+                            .get("output_path")
+                            .and_then(Value::as_str)
+                            .map(PathBuf::from);
+                        let command = v
+                            .get("args")
+                            .and_then(|a| a.get("command"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let _ = tx_events.send(AgentMsg::Tool {
+                            line,
+                            path,
+                            command,
+                        });
                     } else {
                         let _ = tx_events.send(AgentMsg::Line(line));
                     }
@@ -368,6 +436,8 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut scroll_query: Option<(String, usize)> = None;
     let mut title_spawned = false;
     let mut show_tools = true;
+    let mut latest_tool: Option<(PathBuf, String)> = None;
+    let mut tail_view: Option<ToolTail> = None;
     if let Ok(mut agent_probe) = crate::transcript::Transcript::new(&current_root)
         .load_initial()
         .map(|_| ())
@@ -429,6 +499,24 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             let st = Paragraph::new(status.as_str())
                 .style(ratatui::style::Style::default().fg(theme.muted));
             f.render_widget(st, chunks[2]);
+            if let Some(view) = tail_view.as_mut() {
+                view.refresh();
+                let area = f.area();
+                let width = (area.width * 4 / 5).max(30).min(area.width);
+                let height = (area.height * 3 / 5).max(8).min(area.height);
+                let popup = ratatui::layout::Rect {
+                    x: (area.width.saturating_sub(width)) / 2,
+                    y: (area.height.saturating_sub(height)) / 2,
+                    width,
+                    height,
+                };
+                f.render_widget(Clear, popup);
+                let title = format!("$ {} — live tail (Ctrl-O collapses)", view.command);
+                let body = Paragraph::new(view.cache.as_str())
+                    .block(Block::default().borders(Borders::ALL).title(title))
+                    .wrap(Wrap { trim: false });
+                f.render_widget(body, popup);
+            }
             let before_cursor = &input.text[..input.cursor.min(input.text.len())];
             let x = chunks[1].x + 1 + unicode_width::UnicodeWidthStr::width(before_cursor) as u16;
             f.set_cursor_position((x.min(chunks[1].right().saturating_sub(1)), chunks[1].y + 1));
@@ -566,8 +654,16 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                 }
                             }
                             (KeyCode::Char('o'), m) if m.contains(KeyModifiers::CONTROL) => {
-                                show_tools = !show_tools;
-                                status = if show_tools { "tool output expanded".into() } else { "tool output collapsed".into() };
+                                if tail_view.is_some() {
+                                    tail_view = None;
+                                    status = "tool output collapsed".into();
+                                } else if let Some((path, command)) = latest_tool.clone() {
+                                    tail_view = Some(ToolTail::new(path, command));
+                                    status = "tool output expanded; Ctrl-O collapses it".into();
+                                } else {
+                                    show_tools = !show_tools;
+                                    status = if show_tools { "tool output expanded".into() } else { "tool output collapsed".into() };
+                                }
                             }
                             (KeyCode::Char('g'), m) if m.contains(KeyModifiers::CONTROL) => {
                                 let path = std::env::temp_dir().join(format!("freehand-input-{}.txt", std::process::id()));
@@ -712,7 +808,10 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                     AgentMsg::Line(line) => {
                         for l in super::markdown::render_markdown(&line, guard.terminal.size()?.width.saturating_sub(2) as usize) { scroll.push(l); }
                     }
-                    AgentMsg::Tool(line) => {
+                    AgentMsg::Tool { line, path, command } => {
+                        if let (Some(path), Some(command)) = (path, command) {
+                            latest_tool = Some((path, command));
+                        }
                         if show_tools {
                             for l in super::markdown::render_markdown(&line, guard.terminal.size()?.width.saturating_sub(2) as usize) { scroll.push(l); }
                         } else if line.starts_with("\n$ ") {

@@ -235,3 +235,20 @@ async fn at_file_index_is_bounded_and_completes_paths() {
     let matches = freehand::tui::file_index::complete_at("look at @main", &files);
     assert!(!matches.is_empty());
 }
+
+#[test]
+fn custom_commands_expand_unicode_whitespace_arguments() {
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(cwd.path().join(".freehand/commands")).unwrap();
+    std::fs::write(
+        cwd.path().join(".freehand/commands/review.md"),
+        "description: review\n---\nReview $ARGUMENTS carefully",
+    )
+    .unwrap();
+    let expanded =
+        freehand::commands::expand_custom("/review\t src/main.rs\n第二行", cwd.path()).unwrap();
+    assert!(expanded.contains("Review src/main.rs\n第二行 carefully"));
+    let (name, args) = freehand::commands::split_unicode("/copy  code\u{3000}2");
+    assert_eq!(name, "/copy");
+    assert_eq!(args, "code\u{3000}2");
+}

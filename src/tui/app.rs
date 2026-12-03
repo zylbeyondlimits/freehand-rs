@@ -356,6 +356,14 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                     if text.starts_with('/') {
                                         let handled = handle_command(&text, &mut current_root, &mut scroll, &mut status, &mut input, &mut mouse_enabled, &mut guard).await;
                                         if handled == "quit" { break; }
+                                        if let Some(prompt) = handled.strip_prefix("submit:") {
+                                            let prompt = prompt.to_string();
+                                            if !running {
+                                                running = true; cancel = CancellationToken::new(); status = "working…".into();
+                                                let tx2 = tx.clone(); let r = current_root.clone(); let c = cancel.clone(); let inbox = steer_inbox.clone();
+                                                tokio::spawn(run_turn(r, prompt, tx2, c, inbox, vec![]));
+                                            } else if let Ok(mut q) = steer_inbox.lock() { q.push_back((prompt, vec![])); }
+                                        }
                                     } else if let Some(cmd) = text.strip_prefix('!') {
                                         let out = run_bang(cmd, root).await;
                                         scroll.push(Line::from(out));
@@ -570,7 +578,7 @@ async fn handle_command(
     input: &mut Input,
     mouse_enabled: &mut bool,
     guard: &mut TerminalGuard,
-) -> &'static str {
+) -> String {
     let aliased;
     let text = if text.starts_with("/clear") {
         aliased = text.replacen("/clear", "/new", 1);
@@ -583,7 +591,7 @@ async fn handle_command(
     };
     let (name, args) = crate::commands::split_unicode(text);
     match name.as_str() {
-        "/quit" | "/exit" => return "quit",
+        "/quit" | "/exit" => return "quit".into(),
         "/help" => {
             for (n, d) in crate::commands::MENU {
                 scroll.push(Line::from(format!("{n:<12} {d}")));
@@ -896,14 +904,11 @@ async fn handle_command(
                 text,
                 &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             ) {
-                scroll.push(Line::from(format!(
-                    "[custom command expanded: {}]",
-                    expanded.lines().next().unwrap_or("")
-                )));
+                return format!("submit:{expanded}");
             } else {
                 *status = format!("unknown command {name}");
             }
         }
     }
-    ""
+    String::new()
 }

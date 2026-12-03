@@ -129,6 +129,8 @@ impl Transcript {
                     bytes_after: raw.len(),
                     error: None,
                 };
+                self.saved_len = items.len();
+                self.saved_bytes = raw.len();
                 self.items = items;
                 self.items.extend(tail);
                 self.sha = sha;

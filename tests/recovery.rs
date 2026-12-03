@@ -149,3 +149,32 @@ fn retries_429_and_honors_retry_after() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains(r#""type":"retry"#), "{stdout}");
 }
+
+#[test]
+fn repeated_transcript_edits_do_not_duplicate_preserved_tail() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join(".state")).unwrap();
+    let initial = json!({"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]});
+    freehand::fs_util::atomic_write_json(&root.path().join("transcript.json"), &initial).unwrap();
+    let mut t = freehand::transcript::Transcript::new(root.path());
+    t.load_initial().unwrap();
+    // Simulate a completed tool result appended in memory after the saved prefix.
+    t.items
+        .push(json!({"type":"function_call_output","call_id":"c","output":"tail"}));
+    let edited = json!({"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"edited"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"adopted prefix"}]}]});
+    freehand::fs_util::atomic_write_json(&root.path().join("transcript.json"), &edited).unwrap();
+    assert!(t.load_if_edited().unwrap().is_some());
+    assert_eq!(t.items.len(), 3);
+    // A second edit starts from the adopted disk prefix, not the pre-edit saved length; the tail is still singular.
+    let edited2 = json!({"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"edited twice"}]}]});
+    freehand::fs_util::atomic_write_json(&root.path().join("transcript.json"), &edited2).unwrap();
+    assert!(t.load_if_edited().unwrap().is_some());
+    assert_eq!(t.items.len(), 2);
+    assert_eq!(
+        t.items
+            .iter()
+            .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call_output"))
+            .count(),
+        1
+    );
+}

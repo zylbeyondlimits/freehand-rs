@@ -129,3 +129,72 @@ fn persistent_mcp_call_uses_unix_daemon() {
     );
     assert!(String::from_utf8_lossy(&call.stdout).contains("persistent"));
 }
+
+fn write_slow_server(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("slow_mcp.py");
+    std::fs::write(&path, r#"#!/usr/bin/env python3
+import json,sys,time
+for line in sys.stdin:
+    try: v=json.loads(line)
+    except Exception: continue
+    if 'id' not in v: continue
+    method=v.get('method')
+    if method=='initialize': result={'protocolVersion':'2025-06-18','capabilities':{},'serverInfo':{'name':'slow','version':'1'}}
+    elif method=='tools/list': result={'tools':[{'name':'slow','description':'sleeps','inputSchema':{'type':'object'}}]}
+    elif method=='tools/call': time.sleep(10); result={'content':[{'type':'text','text':'late'}]}
+    else: result={}
+    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':v['id'],'result':result})+'\n'); sys.stdout.flush()
+"#).unwrap();
+    path
+}
+
+#[test]
+fn persistent_daemon_honors_caller_timeout() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let server = write_slow_server(cwd.path());
+    let add = cli(
+        home.path(),
+        cwd.path(),
+        &[
+            "mcp",
+            "add",
+            "slowp",
+            "--persistent",
+            "--",
+            "python3",
+            server.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let start = std::time::Instant::now();
+    let call = cli(
+        home.path(),
+        cwd.path(),
+        &["mcp", "call", "slowp", "slow", r"{}", "--timeout", "1"],
+    );
+    let elapsed = start.elapsed();
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&call.stdout),
+        String::from_utf8_lossy(&call.stderr)
+    );
+    // The daemon's own upstream timeout (not the hardcoded 30s, not a bare socket error)
+    // must surface well before the child server's 10s sleep finishes.
+    assert!(
+        elapsed < std::time::Duration::from_secs(8),
+        "finished in {elapsed:?}"
+    );
+    assert!(
+        out.contains("timed out") || out.contains("timeout"),
+        "clean timeout error, not the late result: {out}"
+    );
+    assert!(
+        !out.contains("late"),
+        "the slow response never arrives: {out}"
+    );
+}

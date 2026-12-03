@@ -622,11 +622,16 @@ fn ensure_persistent(name: &str, spec: &Value, timeout: Duration) -> Result<std:
 
 fn persistent_tools(name: &str, spec: &Value, timeout: Duration) -> Result<Vec<Value>> {
     let sock = ensure_persistent(name, spec, timeout)?;
-    Ok(sock_call(&sock, json!({"op":"tools"}), timeout)?
-        .get("tools")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default())
+    let socket_timeout = timeout + Duration::from_secs(5);
+    Ok(sock_call(
+        &sock,
+        json!({"op":"tools","timeout_ms":timeout.as_millis() as u64}),
+        socket_timeout,
+    )?
+    .get("tools")
+    .and_then(Value::as_array)
+    .cloned()
+    .unwrap_or_default())
 }
 
 fn persistent_call(
@@ -637,10 +642,11 @@ fn persistent_call(
     timeout: Duration,
 ) -> Result<Value> {
     let sock = ensure_persistent(name, spec, timeout)?;
+    let socket_timeout = timeout + Duration::from_secs(5);
     Ok(sock_call(
         &sock,
-        json!({"op":"call","tool":tool,"arguments":args}),
-        timeout,
+        json!({"op":"call","tool":tool,"arguments":args,"timeout_ms":timeout.as_millis() as u64}),
+        socket_timeout,
     )?
     .get("result")
     .cloned()
@@ -692,7 +698,13 @@ pub fn serve_daemon(name: &str, idle: Duration) -> Result<i32> {
                     }
                 }
                 let reply = match serde_json::from_str::<Value>(buf.trim()) {
-                    Ok(req) => match req.get("op").and_then(Value::as_str) {
+                    Ok(req) => {
+                        let timeout = Duration::from_millis(
+                            req.get("timeout_ms")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(30_000),
+                        );
+                        match req.get("op").and_then(Value::as_str) {
                         Some("ping") => json!({"ok":true}),
                         Some("tools") => {
                             let mut cursor = Value::Null;
@@ -700,7 +712,7 @@ pub fn serve_daemon(name: &str, idle: Duration) -> Result<i32> {
                             let mut error = None;
                             for _ in 0..50 {
                                 let params = if cursor.is_null() { json!({}) } else { json!({"cursor":cursor}) };
-                                match client.request("tools/list", params) {
+                                match client.request_timeout("tools/list", params, timeout) {
                                     Ok(r) => {
                                         if let Some(arr) = r.get("tools").and_then(Value::as_array) { all.extend(arr.clone()) }
                                         cursor = r.get("nextCursor").cloned().unwrap_or(Value::Null);
@@ -711,9 +723,10 @@ pub fn serve_daemon(name: &str, idle: Duration) -> Result<i32> {
                             }
                             if let Some(e) = error { json!({"error":e}) } else { json!({"tools":all}) }
                         }
-                        Some("call") => match client.request(
+                        Some("call") => match client.request_timeout(
                             "tools/call",
                             json!({"name":req.get("tool").and_then(Value::as_str).unwrap_or(""),"arguments":req.get("arguments").cloned().unwrap_or_else(||json!({}))}),
+                            timeout,
                         ) {
                             Ok(result) => json!({"result":result}),
                             Err(e) => json!({"error":e.to_string()}),
@@ -723,7 +736,8 @@ pub fn serve_daemon(name: &str, idle: Duration) -> Result<i32> {
                             break;
                         }
                         _ => json!({"error":"unknown op"}),
-                    },
+                        }
+                    }
                     Err(e) => json!({"error":format!("invalid request: {e}")}),
                 };
                 let _ = conn.write_all((serde_json::to_string(&reply)? + "\n").as_bytes());

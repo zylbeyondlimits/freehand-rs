@@ -219,6 +219,18 @@ struct ActivePicker {
     action: PickerAction,
 }
 
+
+/// Fetch live `/v1/models` rows from the configured gateway/provider, in the background.
+fn spawn_live_models(root: &Path) -> tokio::sync::oneshot::Receiver<Vec<(String, String)>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let cfg = crate::session::load_config(root).unwrap_or_else(|_| json!({}));
+    tokio::spawn(async move {
+        let rows = crate::cli::fetch_models_rows(&cfg).await.unwrap_or_default();
+        let _ = tx.send(rows);
+    });
+    rx
+}
+
 fn model_picker(current: &str) -> ActivePicker {
     let mut rows = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -978,6 +990,8 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut menu_open = true;
     let mut menu_index: usize = 0;
     let mut help_open = false;
+    let mut live_models_rx: Option<tokio::sync::oneshot::Receiver<Vec<(String, String)>>> = None;
+    let mut live_models_done = false;
     let mut edit_flash: Option<(String, Instant)> = None;
     let mut stream_text = String::new();
     let mut stream_reasoning = String::new();
@@ -1016,6 +1030,36 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
         tokio::spawn(run_turn(r, String::new(), tx2, c, inbox, vec![], false));
     }
     loop {
+        let model_picker_open = active_picker
+            .as_ref()
+            .map(|a| matches!(a.action, PickerAction::Model))
+            .unwrap_or(false);
+        if !model_picker_open {
+            live_models_done = false;
+        }
+        if model_picker_open && live_models_rx.is_none() && !live_models_done {
+            live_models_done = true;
+            live_models_rx = Some(spawn_live_models(&current_root));
+        }
+        if let Some(rx) = live_models_rx.as_mut() {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    live_models_rx = None;
+                    if let Some(active) = active_picker.as_mut()
+                        && matches!(active.action, PickerAction::Model)
+                    {
+                        let mut seen: std::collections::HashSet<String> = active.picker.items.iter().map(|(l, _)| l.clone()).collect();
+                        for (model, desc) in rows {
+                            if seen.insert(model.clone()) {
+                                active.picker.items.push((model, desc));
+                            }
+                        }
+                    }
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => live_models_rx = None,
+            }
+        }
         guard.terminal.draw(|f| {
             use ratatui::style::{Modifier, Style};
             let pal = &theme;

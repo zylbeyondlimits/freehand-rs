@@ -546,6 +546,16 @@ fn cmd_check(service: Option<String>) -> Result<i32> {
     Ok(0)
 }
 
+/// Live `/v1/models` rows for a session config, reused by the TUI model picker.
+/// Side effect: refreshes the shared models cache, exactly like `freehand models`.
+pub async fn fetch_models_rows(cfg: &Value) -> Result<Vec<(String, String)>> {
+    let provider = cfg
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    list_models_live(provider).await
+}
+
 async fn list_models_live(provider: Option<String>) -> Result<Vec<(String, String)>> {
     let settings = crate::config::load_settings();
     let name = provider

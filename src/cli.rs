@@ -320,7 +320,11 @@ async fn run_interactive(cli: &Cli) -> Result<i32> {
     validate_overrides(cli)?;
     let task = cli.message.clone().unwrap_or_default();
     let root = select_session(cli, &task, false).await?;
-    crate::tui::run_interactive(&root, true).await?;
+    let mouse = crate::config::load_settings()
+        .get("mouse")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    crate::tui::run_interactive(&root, mouse).await?;
     Ok(0)
 }
 

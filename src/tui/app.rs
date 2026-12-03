@@ -143,13 +143,15 @@ async fn run_turn(
 }
 
 fn open_editor(path: &Path) -> Result<()> {
-    let editor = std::env::var("EDITOR").unwrap_or_else(|_| {
-        if cfg!(target_os = "macos") {
-            "open -W -t".into()
-        } else {
-            "vi".into()
-        }
-    });
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| {
+            if cfg!(target_os = "macos") {
+                "open -W -t".into()
+            } else {
+                "vi".into()
+            }
+        });
     let parts = shell_words::split(&editor).unwrap_or_else(|_| vec![editor.clone()]);
     if let Some((cmd, args)) = parts.split_first() {
         let status = std::process::Command::new(cmd)
@@ -169,6 +171,13 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let theme = theme::detect_nonblocking();
     let mut events = EventStream::new();
     let mut input = Input::default();
+    if crate::config::load_settings()
+        .get("editor_mode")
+        .and_then(Value::as_str)
+        == Some("vim")
+    {
+        input.mode = super::input::InputMode::ViInsert;
+    }
     let mut scroll = Scrollback::new(20_000);
     let mut running = false;
     let mut cancel = CancellationToken::new();
@@ -178,6 +187,8 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     scroll.push(Line::from(
         "Freehand — type a message. /help lists commands; Ctrl-C or Esc cancels a running turn.",
     ));
+    let mut current_root = root.to_path_buf();
+    let mut mouse_enabled = mouse;
     loop {
         guard.terminal.draw(|f| {
             let chunks = Layout::default()
@@ -221,11 +232,12 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => {
                                 if running { cancel.cancel(); status = "cancelling…".into(); } else { break; }
                             }
+                            (KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) && input.text.is_empty() && !running => break,
                             (KeyCode::Esc, _) if running => { cancel.cancel(); status = "cancelling…".into(); }
                             (KeyCode::Enter, _) => {
                                 if let Some(text) = input.submit() {
                                     if text.starts_with('/') {
-                                        let handled = handle_command(&text, root, &mut scroll, &mut status).await;
+                                        let handled = handle_command(&text, &mut current_root, &mut scroll, &mut status, &mut input, &mut mouse_enabled).await;
                                         if handled == "quit" { break; }
                                     } else if let Some(cmd) = text.strip_prefix('!') {
                                         let out = run_bang(cmd, root).await;
@@ -233,7 +245,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                     } else if !running {
                                         running = true; cancel = CancellationToken::new();
                                         status = "working…".into();
-                                        let tx2 = tx.clone(); let r = root.to_path_buf(); let c = cancel.clone();
+                                        let tx2 = tx.clone(); let r = current_root.clone(); let c = cancel.clone();
                                         let inbox = steer_inbox.clone();
                                         tokio::spawn(run_turn(r, text, tx2, c, inbox));
                                     } else {
@@ -244,7 +256,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             }
                             (KeyCode::Char('g'), m) if m.contains(KeyModifiers::CONTROL) => {
                                 guard.restore();
-                                let path = root.join("transcript.json");
+                                let path = current_root.join("transcript.json");
                                 let _ = open_editor(&path);
                                 enable_raw_mode()?;
                                 execute!(io::stdout(), EnterAlternateScreen)?;
@@ -335,12 +347,35 @@ async fn run_bang(cmd: &str, root: &Path) -> String {
     }
 }
 
+fn write_session_setting(root: &Path, key: &str, value: Value) -> Result<()> {
+    let path = root.join("config.json");
+    let mut raw = crate::fs_util::read_json(&path)?.unwrap_or_else(|| json!({}));
+    if !raw.is_object() {
+        raw = json!({});
+    }
+    raw[key] = value;
+    crate::fs_util::atomic_write_json(&path, &raw)?;
+    Ok(())
+}
+
 async fn handle_command(
     text: &str,
-    root: &Path,
+    root: &mut PathBuf,
     scroll: &mut Scrollback,
     status: &mut String,
+    input: &mut Input,
+    mouse_enabled: &mut bool,
 ) -> &'static str {
+    let aliased;
+    let text = if text.starts_with("/clear") {
+        aliased = text.replacen("/clear", "/new", 1);
+        aliased.as_str()
+    } else if text.starts_with("/branch") {
+        aliased = text.replacen("/branch", "/fork", 1);
+        aliased.as_str()
+    } else {
+        text
+    };
     let (name, args) = crate::commands::split_unicode(text);
     match name.as_str() {
         "/quit" | "/exit" => return "quit",
@@ -411,6 +446,230 @@ async fn handle_command(
         "/context" => {
             *status = "press Ctrl-G to edit context in $EDITOR".into();
         }
+        "/model" => {
+            let mut raw = crate::fs_util::read_json(&root.join("config.json"))
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| json!({}));
+            if args.is_empty() {
+                let current = raw.get("model").and_then(Value::as_str).unwrap_or("");
+                scroll.push(Line::from(format!("model: {current}; use /model NAME")));
+            } else {
+                let current_merged =
+                    crate::session::load_config(root).unwrap_or_else(|_| json!({}));
+                raw["model"] = json!(args);
+                if let Some(obj) = crate::config::model_changes(&current_merged, &args).as_object()
+                {
+                    for (k, v) in obj {
+                        raw[k.clone()] = v.clone();
+                    }
+                }
+                match crate::fs_util::atomic_write_json(&root.join("config.json"), &raw) {
+                    Ok(_) => *status = format!("model: {args}"),
+                    Err(e) => *status = format!("model change failed: {e}"),
+                }
+            }
+        }
+        "/effort" => {
+            if args.is_empty() {
+                let cfg = crate::session::load_config(root).unwrap_or_else(|_| json!({}));
+                scroll.push(Line::from(format!(
+                    "reasoning effort: {}",
+                    cfg.get("reasoning_effort")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                )));
+            } else if crate::config::validate_effort(&args) {
+                match write_session_setting(root, "reasoning_effort", json!(args)) {
+                    Ok(_) => *status = format!("reasoning effort: {args}"),
+                    Err(e) => *status = format!("effort change failed: {e}"),
+                }
+            } else {
+                *status = "effort must be none, off, low, medium, high, xhigh or max".into();
+            }
+        }
+        "/usage" => {
+            let meta = crate::fs_util::read_json(&root.join(".state/meta.json"))
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| json!({}));
+            let input_tokens = meta
+                .get("input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cached = meta
+                .get("cached_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output = meta
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let calls = meta.get("model_calls").and_then(Value::as_u64).unwrap_or(0);
+            let cost = meta.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
+            scroll.push(Line::from(format!("this session: {calls} model calls · in {input_tokens} ({cached} cached) · out {output} · ${cost:.4}")));
+        }
+        "/thinking" => {
+            let mode = if args.is_empty() {
+                "titles"
+            } else {
+                args.as_str()
+            };
+            if ["titles", "full", "off"].contains(&mode) {
+                let _ = crate::config::save_setting("show_thinking", json!(mode));
+                *status = format!("reasoning summaries: {mode}");
+            } else {
+                *status = "use /thinking titles, /thinking full or /thinking off".into();
+            }
+        }
+        "/theme" => {
+            let mode = if args.is_empty() {
+                "auto"
+            } else {
+                args.as_str()
+            };
+            if ["auto", "dark", "light"].contains(&mode) {
+                let _ = crate::config::save_setting("theme", json!(mode));
+                *status = format!("theme preference saved: {mode}; restart to repaint fully");
+            } else {
+                *status = "use /theme auto, /theme dark or /theme light".into();
+            }
+        }
+        "/vim" => {
+            let on = if args == "on" {
+                true
+            } else if args == "off" {
+                false
+            } else {
+                input.mode != super::input::InputMode::ViInsert
+            };
+            input.mode = if on {
+                super::input::InputMode::ViInsert
+            } else {
+                super::input::InputMode::Emacs
+            };
+            let _ =
+                crate::config::save_setting("editor_mode", json!(if on { "vim" } else { "emacs" }));
+            *status = if on {
+                "vim input on".into()
+            } else {
+                "vim input off".into()
+            };
+        }
+        "/mouse" => {
+            let on = if args == "on" {
+                true
+            } else if args == "off" {
+                false
+            } else {
+                !*mouse_enabled
+            };
+            *mouse_enabled = on;
+            let _ = crate::config::save_setting("mouse", json!(on));
+            if on {
+                let _ = execute!(io::stdout(), EnableMouseCapture);
+            } else {
+                let _ = execute!(io::stdout(), DisableMouseCapture);
+            }
+            *status = if on {
+                "mouse capture on".into()
+            } else {
+                "mouse capture off; terminal selection enabled".into()
+            };
+        }
+        "/skills" => {
+            let cwd = crate::session::load_config(root)
+                .ok()
+                .and_then(|c| c.get("workdir").and_then(Value::as_str).map(str::to_string))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let skills = crate::commands::skills_list(&cwd);
+            if skills.is_empty() {
+                scroll.push(Line::from("no skills found"));
+            }
+            for (name, desc, path) in skills {
+                scroll.push(Line::from(format!(
+                    "{name:<20} {desc} ({})",
+                    path.display()
+                )));
+            }
+        }
+        "/mcp" => {
+            let servers = crate::mcp::servers();
+            if args.is_empty() {
+                if servers.is_empty() {
+                    scroll.push(Line::from("no MCP servers configured"));
+                }
+                for (name, _) in servers {
+                    scroll.push(Line::from(format!("MCP server: {name}")));
+                }
+            } else {
+                match crate::mcp::tools(&args, None).await {
+                    Ok(tools) => scroll.push(Line::from(
+                        serde_json::to_string_pretty(&tools).unwrap_or_default(),
+                    )),
+                    Err(e) => *status = format!("MCP error: {e}"),
+                }
+            }
+        }
+        "/rename" => {
+            if args.is_empty() {
+                *status = "usage: /rename <title>".into();
+            } else if let Ok(Some(mut info)) = crate::fs_util::read_json(&root.join("session.json"))
+            {
+                info["title"] = json!(args);
+                let _ = crate::fs_util::atomic_write_json(&root.join("session.json"), &info);
+                *status = format!("renamed: {args}");
+            }
+        }
+        "/fork" => match crate::session::fork(root) {
+            Ok(new) => {
+                *root = new;
+                *status = format!(
+                    "forked to {}",
+                    root.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                );
+                scroll.push(Line::from(format!("[forked session {}]", root.display())));
+            }
+            Err(e) => *status = format!("fork failed: {e}"),
+        },
+        "/new" => {
+            let cwd = crate::session::load_config(root)
+                .ok()
+                .and_then(|c| c.get("workdir").and_then(Value::as_str).map(str::to_string))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            match crate::session::create(&cwd, "", true, &json!({})) {
+                Ok(new) => {
+                    *root = new;
+                    scroll.push(Line::from(format!("[new session {}]", root.display())));
+                }
+                Err(e) => *status = format!("new session failed: {e}"),
+            }
+        }
+        "/resume" => {
+            let cwd = crate::session::load_config(root)
+                .ok()
+                .and_then(|c| c.get("workdir").and_then(Value::as_str).map(str::to_string))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let query = if args.is_empty() {
+                None
+            } else {
+                Some(args.as_str())
+            };
+            match crate::session::find(query, &cwd) {
+                Ok(new) => {
+                    *root = new;
+                    scroll.push(Line::from(format!("[resumed {}]", root.display())));
+                }
+                Err(e) => *status = format!("resume failed: {e}"),
+            }
+        }
+        "/login" => {
+            *status = "use `freehand login` outside the full-screen UI for browser sign-in".into()
+        }
+        "/logout" => *status = "use `freehand logout` outside the full-screen UI".into(),
         "/status" => {
             let cfg = crate::session::load_config(root)
                 .ok()

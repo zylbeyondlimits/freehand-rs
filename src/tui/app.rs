@@ -343,6 +343,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     let mut next_paste = 1usize;
     let mut last_esc: Option<Instant> = None;
     let mut history_query: Option<String> = None;
+    let mut scroll_query: Option<(String, usize)> = None;
     if let Ok(mut agent_probe) = crate::transcript::Transcript::new(&current_root)
         .load_initial()
         .map(|_| ())
@@ -440,6 +441,7 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                             }
                             (KeyCode::Enter, _) => {
                                 history_query = None;
+                                scroll_query = None;
                                 if let Some(mut text) = input.submit() {
                                     for (token, body) in pastes.drain() {
                                         if text.contains(&token) {
@@ -506,6 +508,26 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                                         status = format!("history search: {query}");
                                     } else {
                                         status = format!("no history match: {query}");
+                                    }
+                                }
+                            }
+                            (KeyCode::Char('f'), m) if m.contains(KeyModifiers::CONTROL) => {
+                                let query = scroll_query.as_ref().map(|(q, _)| q.clone()).unwrap_or_else(|| input.text.clone());
+                                if query.trim().is_empty() {
+                                    status = "type a search query, then press Ctrl-F".into();
+                                } else {
+                                    let plain_lines: Vec<String> = scroll.lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect();
+                                    let start = scroll_query.as_ref().map(|(_, p)| *p).unwrap_or(plain_lines.len());
+                                    let mut found = None;
+                                    for pos in (0..start.min(plain_lines.len())).rev() {
+                                        if plain_lines[pos].contains(&query) { found = Some(pos); break; }
+                                    }
+                                    if let Some(pos) = found.or_else(|| plain_lines.iter().rposition(|l| l.contains(&query))) {
+                                        scroll_query = Some((query.clone(), pos));
+                                        scroll.scroll = plain_lines.len().saturating_sub(pos + 1);
+                                        status = format!("scrollback search: {query}");
+                                    } else {
+                                        status = format!("no scrollback match: {query}");
                                     }
                                 }
                             }

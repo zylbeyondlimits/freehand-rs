@@ -76,6 +76,28 @@ fn install_panic_hook() {
     }));
 }
 
+fn apple_script_string(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', " ")
+}
+
+fn notify_macos(title: &str, body: &str) {
+    if std::env::consts::OS != "macos" {
+        return;
+    }
+    let script = format!(
+        "display notification \"{}\" with title \"{}\"",
+        apple_script_string(body),
+        apple_script_string(title)
+    );
+    let _ = std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 fn run_editor_suspended(guard: &mut TerminalGuard, path: &Path, initial: &str) -> Result<String> {
     guard.restore();
     let result = open_editor_text(path, initial);
@@ -490,7 +512,13 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
                     AgentMsg::Done(result) => {
                         running = false;
                         match result {
-                            Ok(reply) => { status = "ready".into(); if !reply.trim().is_empty() { for l in super::markdown::render_markdown(&reply, guard.terminal.size()?.width.saturating_sub(2) as usize) { scroll.push(l); } } }
+                            Ok(reply) => {
+                                status = "ready".into();
+                                if crate::config::load_settings().get("notifications").and_then(Value::as_bool).unwrap_or(true) {
+                                    notify_macos("Freehand", if reply.trim().is_empty() { "turn completed" } else { reply.lines().next().unwrap_or("turn completed") });
+                                }
+                                if !reply.trim().is_empty() { for l in super::markdown::render_markdown(&reply, guard.terminal.size()?.width.saturating_sub(2) as usize) { scroll.push(l); } }
+                            }
                             Err(e) => { status = format!("error: {e}"); scroll.push(Line::from(format!("[error] {e}"))); }
                         }
                     }

@@ -103,12 +103,25 @@ impl Store {
         })
     }
     pub fn access_token(&self) -> Option<String> {
-        self.access_token_result(false).ok()
+        let acct = self.active()?;
+        if acct
+            .get("expires_at")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            - REFRESH_MARGIN_S as f64
+            > now()
+        {
+            return acct
+                .get("access_token")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+        None
     }
 
     /// Return a valid ChatGPT access token, refreshing it under auth.lock when near expiry. Refresh tokens rotate,
     /// so the lock spans the read/refresh/write sequence.
-    pub fn access_token_result(&self, force_refresh: bool) -> Result<String> {
+    pub async fn access_token_result(&self, force_refresh: bool) -> Result<String> {
         let acct = self
             .active()
             .context("not signed in with ChatGPT; run `freehand login`")?;
@@ -184,17 +197,8 @@ impl Store {
             ),
             ("resource", RESOURCE),
         ];
-        let response = std::thread::scope(|_| {
-            // Refresh is infrequent and Store is synchronous at the credential boundary; use a short-lived runtime
-            // here rather than forcing every provider call to depend on a particular executor context.
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(post_form(
-                    &format!("{}/api/accounts/oauth/token", auth_base()),
-                    &body,
-                ))
-        })?;
+        let response =
+            post_form(&format!("{}/api/accounts/oauth/token", auth_base()), &body).await?;
         apply_token_response(&mut acct, &response)?;
         data["accounts"][&active] = acct.clone();
         self.write(&data)?;

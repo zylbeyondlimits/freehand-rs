@@ -267,7 +267,7 @@ impl Agent {
         Ok((command, timeout, description))
     }
 
-    fn credential(&mut self) -> Result<(Option<String>, String)> {
+    async fn credential(&mut self) -> Result<(Option<String>, String)> {
         let mode = self
             .config
             .get("auth")
@@ -283,7 +283,11 @@ impl Agent {
             .unwrap_or(self.provider.api_key_env());
         if matches!(mode, "auto" | "chatgpt")
             && self.provider.name() == providers::RESPONSES
-            && let Some(t) = auth::Store::default().access_token()
+            && let Some(t) = auth::Store::default()
+                .access_token_result(false)
+                .await
+                .ok()
+                .or_else(|| auth::Store::default().access_token())
         {
             return Ok((Some(t), "chatgpt".into()));
         }
@@ -352,7 +356,7 @@ impl Agent {
         let mut cfg = self.config.clone();
         cfg["stream"] = json!(false);
         cfg["compaction"] = json!({"enabled":false});
-        let (token, credential_kind) = self.credential()?;
+        let (token, credential_kind) = self.credential().await?;
         let req = ProviderRequest {
             cfg,
             items: vec![user],
@@ -407,6 +411,7 @@ impl Agent {
     async fn send_once(&mut self) -> std::result::Result<Value, ProviderError> {
         let (token, credential_kind) = self
             .credential()
+            .await
             .map_err(|e| ProviderError::Other(e.to_string()))?;
         let (stream_tx, mut stream_rx) = unbounded_channel::<(String, Value)>();
         let (request_tx, mut request_rx) = unbounded_channel();

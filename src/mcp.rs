@@ -313,6 +313,19 @@ pub fn result_text(result: &Value, media_dir: &std::path::Path) -> Result<String
                         .decode(data)
                         .unwrap_or_default();
                     std::fs::create_dir_all(media_dir)?;
+                    if let Ok(rd) = std::fs::read_dir(media_dir) {
+                        for entry in rd.flatten() {
+                            let stale = entry
+                                .metadata()
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|t| t.elapsed().ok())
+                                .is_some_and(|d| d.as_secs() > 86400);
+                            if stale {
+                                let _ = std::fs::remove_file(entry.path());
+                            }
+                        }
+                    }
                     let path = media_dir.join(format!(
                         "mcp-{}{}.{}",
                         chrono::Utc::now().timestamp_millis(),

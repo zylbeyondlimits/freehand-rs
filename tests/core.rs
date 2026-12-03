@@ -757,3 +757,107 @@ fn stats_reads_python_journal_model_calls() {
         "cost={cost} unpriced={unpriced}"
     );
 }
+
+#[test]
+fn shell_quote_embeds_single_quotes_safely() {
+    assert_eq!(freehand::bash::shell_quote("a'b"), "'a'\\''b'");
+    assert_eq!(freehand::bash::shell_quote(""), "''");
+    assert_eq!(freehand::bash::shell_quote("plain"), "'plain'");
+}
+
+#[test]
+fn scrollback_scrolls_up_inside_multiline_blocks() {
+    let mut sb = freehand::tui::scrollback::Scrollback::new(1000);
+    sb.push_text("line1\nline2\nline3\nline4\nline5");
+    sb.push_text("tail1\ntail2");
+    // Height 2 at scroll 0 shows the bottom two lines.
+    let bottom: Vec<String> = sb
+        .visible_lines(80, 2)
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect();
+    assert_eq!(bottom, vec!["tail1".to_string(), "tail2".to_string()]);
+    // Scrolling up one line must reveal tail1's predecessor, not duplicate the bottom.
+    sb.scroll = 1;
+    let up: Vec<String> = sb
+        .visible_lines(80, 2)
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect();
+    assert_eq!(up, vec!["line5".to_string(), "tail1".to_string()]);
+    // Deep into the multi-line block: lines 3-4 of the first block.
+    sb.scroll = 3;
+    let deep: Vec<String> = sb
+        .visible_lines(80, 2)
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect();
+    assert_eq!(deep, vec!["line3".to_string(), "line4".to_string()]);
+}
+
+#[test]
+fn compaction_truncates_cjk_tool_output_without_panicking() {
+    let heavy = "\\u{4e2d}".repeat(1500);
+    let items = vec![json!({"type":"function_call_output","output":heavy})];
+    let text = freehand::compaction::serialize(&items);
+    assert!(text.contains("more characters truncated"));
+}
+
+#[test]
+fn compaction_never_splits_inside_a_tool_pair_when_no_user_boundary() {
+    let items = vec![
+        json!({"type":"function_call","name":"bash","arguments":"{}"}),
+        json!({"type":"function_call_output","output":"x"}),
+    ];
+    assert_eq!(freehand::compaction::choose_split(&items, 10), 0);
+}
+
+#[test]
+fn base_model_normalizes_dots_hyphens_dates_and_vendor_prefixes() {
+    assert_eq!(
+        freehand::config::base_model("vendor/claude-opus-5.5"),
+        "claude-opus-5-5"
+    );
+    assert_eq!(
+        freehand::config::base_model("claude-sonnet-4-5-20250514"),
+        "claude-sonnet-4-5"
+    );
+    assert_eq!(
+        freehand::config::base_model("claude-opus-4-1-2025-08-05"),
+        "claude-opus-4-1"
+    );
+}
+
+#[test]
+fn gateway_route_assigns_provider_families() {
+    let gw = json!({"api_base":"http://gw.example/v1"});
+    let route = |m: &str| {
+        freehand::config::gateway_route(m, &gw)
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    assert_eq!(route("claude-opus-5-5"), "anthropic");
+    for m in ["glm-5", "minimax-m2", "mistral-large", "grok-4", "deepseek-v4", "qwen3", "kimi-k3", "gemini-3-pro", "llama-4"] {
+        assert_eq!(route(m), "openai-chat", "{m}");
+    }
+    for m in ["gpt-5", "o1", "o3-mini", "o4-mini", "codex-mini"] {
+        assert_eq!(route(m), "openai-responses", "{m}");
+    }
+}
+
+#[test]
+fn scrollback_stream_updates_single_block_in_place() {
+    let mut sb = freehand::tui::scrollback::Scrollback::new(1000);
+    sb.set_stream("he", true);
+    sb.set_stream("hello", true);
+    sb.set_stream("hello world", true);
+    assert_eq!(sb.block_count(), 1);
+    sb.end_stream();
+    assert!(!sb.streaming());
+    sb.set_stream("next", true);
+    assert_eq!(sb.block_count(), 2);
+    let text = sb.copy_text();
+    assert!(text.contains("hello world"), "{text}");
+}

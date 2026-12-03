@@ -256,3 +256,112 @@ async fn anthropic_streams_deltas_and_survives_midturn_transcript_shrink() {
         })
     ));
 }
+
+fn serve_raw(count: usize, respond: impl Fn(usize) -> (String, String) + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let join = std::thread::spawn(move || {
+        for n in 0..count {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_request(&mut stream);
+            let (status, body) = respond(n);
+            let resp = format!(
+                "HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                status,
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    (format!("http://127.0.0.1:{port}/v1"), join)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn permanent_400_terminates_instead_of_looping_forever() {
+    let (base, join) = serve_raw(16, |_| {
+        ("400 Bad Request".into(), json!({"error":{"message":"invalid: permanently broken"}}).to_string())
+    });
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("FREEHAND_HOME", home.path().join(".freehand"));
+    }
+    let cwd = tempfile::tempdir().unwrap();
+    let root = freehand::session::create(
+        cwd.path(),
+        "permanent failure",
+        false,
+        &json!({"provider":"openai-responses","api_base":base,"auth":"none","model":"gpt-5","request_max_retries":3}),
+    )
+    .unwrap();
+    let mut agent = run_agent(&root).await;
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), agent.run(Some(4))).await;
+    assert!(outcome.is_ok(), "run must terminate, not loop forever");
+    assert!(outcome.unwrap().is_err(), "permanent 400 is an error");
+    drop(join);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn auth_auto_never_sends_chatgpt_oauth_token_to_custom_api_base() {
+    use std::io::BufRead;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let auth_headers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ah = auth_headers.clone();
+    let join = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut authorization = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if line.to_ascii_lowercase().starts_with("authorization:") {
+                    authorization = line.trim().to_string();
+                }
+            }
+            ah.lock().unwrap().push(authorization);
+            let payload = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("FREEHAND_HOME", home.path().join(".freehand"));
+    }
+    // Seed a ChatGPT OAuth account; the custom api_base must never receive its bearer token.
+    std::fs::create_dir_all(home.path().join(".freehand")).unwrap();
+    std::fs::write(
+        home.path().join(".freehand/auth.json"),
+        serde_json::to_string(&json!({"active":"a1","accounts":{"a1":{"access_token":"sk-oauth-secret","refresh_token":"r","client_id":"c","exp":9999999999u64}},"api_keys":{}})).unwrap(),
+    )
+    .unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let root = freehand::session::create(
+        cwd.path(),
+        "oauth gate",
+        false,
+        &json!({"provider":"openai-responses","api_base":format!("http://127.0.0.1:{port}/v1"),"auth":"auto","model":"gpt-5"}),
+    )
+    .unwrap();
+    let mut agent = run_agent(&root).await;
+    let _ = agent.run(Some(1)).await;
+    join.join().unwrap();
+    let headers = auth_headers.lock().unwrap();
+    assert_eq!(headers.len(), 1, "server saw one request");
+    assert!(
+        !headers[0].contains("sk-oauth-secret"),
+        "OAuth token leaked to custom api_base: {}",
+        headers[0]
+    );
+}

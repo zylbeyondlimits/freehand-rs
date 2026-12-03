@@ -1,11 +1,19 @@
-use crate::{auth, bash, calltrace::CallTrace, compaction, config, fs_util, hooks::HookRunner, meter, providers::{self, Provider, ProviderError, ProviderRequest}, transcript::Transcript};
-use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use crate::{
+    auth, bash,
+    calltrace::CallTrace,
+    compaction, fs_util,
+    hooks::HookRunner,
+    meter,
+    providers::{self, Provider, ProviderError, ProviderRequest},
+    transcript::Transcript,
+};
+use anyhow::Result;
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_TIMEOUT_S: u64 = 86400;
@@ -15,7 +23,9 @@ pub fn bash_tool_spec(include_description: bool) -> Value {
         "command":{"type":"string","description":"The bash command to run."},
         "timeout_s":{"type":"integer","minimum":1,"maximum":86400,"description":"Timeout in seconds, 1 to 86400. Omit for the configured default (120 unless changed)."}
     });
-    if include_description { props["description"] = json!({"type":"string","description":"A short human-readable description of what this command does."}); }
+    if include_description {
+        props["description"] = json!({"type":"string","description":"A short human-readable description of what this command does."});
+    }
     json!({
         "type":"function",
         "name":"bash",
@@ -24,7 +34,7 @@ pub fn bash_tool_spec(include_description: bool) -> Value {
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Usage {
     pub input: u64,
     pub cached: u64,
@@ -32,20 +42,59 @@ pub struct Usage {
     pub output: u64,
     pub reasoning: u64,
 }
-impl Default for Usage { fn default() -> Self { Self{input:0,cached:0,cache_write:0,output:0,reasoning:0} } }
 
 pub fn canonical_usage(usage: &Value) -> Usage {
-    let input=usage.get("input_tokens").or_else(||usage.get("prompt_tokens")).and_then(Value::as_u64)
-        .or_else(||usage.get("input_tokens").and_then(Value::as_u64)).unwrap_or(0);
-    let cached=usage.get("input_tokens_details").and_then(|d|d.get("cached_tokens")).and_then(Value::as_u64)
-        .or_else(||usage.get("prompt_tokens_details").and_then(|d|d.get("cached_tokens")).and_then(Value::as_u64))
-        .or_else(||usage.get("cache_read_input_tokens").and_then(Value::as_u64)).unwrap_or(0);
-    let cache_write=usage.get("input_tokens_details").and_then(|d|d.get("cache_write_tokens")).and_then(Value::as_u64)
-        .or_else(||usage.get("cache_creation_input_tokens").and_then(Value::as_u64)).unwrap_or(0);
-    let output=usage.get("output_tokens").or_else(||usage.get("completion_tokens")).and_then(Value::as_u64).unwrap_or(0);
-    let reasoning=usage.get("output_tokens_details").and_then(|d|d.get("reasoning_tokens")).and_then(Value::as_u64)
-        .or_else(||usage.get("completion_tokens_details").and_then(|d|d.get("reasoning_tokens")).and_then(Value::as_u64)).unwrap_or(0);
-    Usage{input,cached,cache_write,output,reasoning}
+    let input = usage
+        .get("input_tokens")
+        .or_else(|| usage.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("input_tokens").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let cached = usage
+        .get("input_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64)
+        })
+        .or_else(|| usage.get("cache_read_input_tokens").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let cache_write = usage
+        .get("input_tokens_details")
+        .and_then(|d| d.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            usage
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0);
+    let output = usage
+        .get("output_tokens")
+        .or_else(|| usage.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let reasoning = usage
+        .get("output_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            usage
+                .get("completion_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0);
+    Usage {
+        input,
+        cached,
+        cache_write,
+        output,
+        reasoning,
+    }
 }
 
 pub struct Agent {
@@ -63,7 +112,7 @@ pub struct Agent {
     pub event_tx: Option<UnboundedSender<Value>>,
     pub trace: Option<CallTrace>,
     pub cancel: CancellationToken,
-    pub steer_inbox: Arc<Mutex<VecDeque<(String,Vec<Value>)>>>,
+    pub steer_inbox: providers::SteerInbox,
     pub interactive: bool,
     pub started: Instant,
     pub last_reply: String,
@@ -71,108 +120,226 @@ pub struct Agent {
 }
 
 impl Agent {
-    pub fn new(root: &Path, config: Value, interactive: bool, event_tx: Option<UnboundedSender<Value>>, cancel: CancellationToken) -> Result<Self> {
-        let provider=providers::get(config.get("provider").and_then(Value::as_str));
-        let mut transcript=Transcript::new(root);
+    pub fn new(
+        root: &Path,
+        config: Value,
+        interactive: bool,
+        event_tx: Option<UnboundedSender<Value>>,
+        cancel: CancellationToken,
+    ) -> Result<Self> {
+        let provider = providers::get(config.get("provider").and_then(Value::as_str));
+        let mut transcript = Transcript::new(root);
         transcript.load_initial()?;
-        let raw_prompt=std::fs::read_to_string(root.join("prompt.md")).unwrap_or_else(|_|crate::prompt::RUNTIME_PROMPT.to_string());
-        let progress=config.get("progress_updates").and_then(Value::as_bool).unwrap_or(false);
-        let mut prompt=crate::prompt::render_prompt(&raw_prompt,&transcript.path,provider.image_part(),progress);
-        if interactive { prompt.push_str(crate::prompt::INTERACTIVE_NOTE); }
-        let trace=CallTrace::new(root).ok().flatten();
-        Ok(Self{root:root.to_path_buf(),config,provider,transcript,prompt,turn:0,usage:Usage::default(),cost_usd:0.0,model_calls:0,tool_calls:0,notes:VecDeque::new(),event_tx,trace,cancel,steer_inbox:Arc::new(Mutex::new(VecDeque::new())),interactive,started:Instant::now(),last_reply:String::new(),status:"running".into()})
+        let raw_prompt = std::fs::read_to_string(root.join("prompt.md"))
+            .unwrap_or_else(|_| crate::prompt::RUNTIME_PROMPT.to_string());
+        let progress = config
+            .get("progress_updates")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut prompt = crate::prompt::render_prompt(
+            &raw_prompt,
+            &transcript.path,
+            provider.image_part(),
+            progress,
+        );
+        if interactive {
+            prompt.push_str(crate::prompt::INTERACTIVE_NOTE);
+        }
+        let trace = CallTrace::new(root).ok().flatten();
+        Ok(Self {
+            root: root.to_path_buf(),
+            config,
+            provider,
+            transcript,
+            prompt,
+            turn: 0,
+            usage: Usage::default(),
+            cost_usd: 0.0,
+            model_calls: 0,
+            tool_calls: 0,
+            notes: VecDeque::new(),
+            event_tx,
+            trace,
+            cancel,
+            steer_inbox: Arc::new(Mutex::new(VecDeque::new())),
+            interactive,
+            started: Instant::now(),
+            last_reply: String::new(),
+            status: "running".into(),
+        })
     }
 
     pub fn emit(&self, data: Value) {
-        if let Some(tx)=&self.event_tx { let _=tx.send(data); }
+        if let Some(tx) = &self.event_tx {
+            let _ = tx.send(data);
+        }
     }
 
     pub fn append_user(&mut self, text: &str) {
-        let item=self.provider.user(&[json!({"type":"input_text","text":text})]);
+        let item = self
+            .provider
+            .user(&[json!({"type":"input_text","text":text})]);
         self.transcript.items.push(item);
     }
 
     pub fn append_user_parts(&mut self, parts: Vec<Value>) {
-        let item=self.provider.user(&parts);
+        let item = self.provider.user(&parts);
         self.transcript.items.push(item);
     }
 
-    pub fn queue_note(&mut self, text: impl Into<String>) { self.notes.push_back(text.into()); }
+    pub fn queue_note(&mut self, text: impl Into<String>) {
+        self.notes.push_back(text.into());
+    }
 
     fn flush_notes(&mut self) {
-        while let Some(note)=self.notes.pop_front() {
-            self.provider.add_note(&mut self.transcript.items,&note);
+        while let Some(note) = self.notes.pop_front() {
+            self.provider.add_note(&mut self.transcript.items, &note);
         }
     }
 
-    fn workdir(&self) -> PathBuf { PathBuf::from(self.config.get("workdir").and_then(Value::as_str).unwrap_or(".")) }
+    fn workdir(&self) -> PathBuf {
+        PathBuf::from(
+            self.config
+                .get("workdir")
+                .and_then(Value::as_str)
+                .unwrap_or("."),
+        )
+    }
 
-    fn validate_call(&self, call: &Value) -> Result<(String,u64,String),String> {
-        let raw=call.get("arguments").and_then(Value::as_str).unwrap_or("{}");
-        let parsed:Value=serde_json::from_str(raw).map_err(|e|format!("arguments must be a JSON object ({e})"))?;
-        let obj=parsed.as_object().ok_or_else(||"arguments must be a JSON object".to_string())?;
-        let command=obj.get("command").and_then(Value::as_str).ok_or_else(||"the bash tool requires a `command` string".to_string())?.to_string();
-        let default_timeout=self.config.get("bash_timeout_s").and_then(Value::as_u64).unwrap_or(bash::DEFAULT_TIMEOUT_S);
-        let timeout=match obj.get("timeout_s") {
-            None|Some(Value::Null)=>default_timeout,
-            Some(v) if v.is_boolean()=>return Err("timeout_s must be an integer number of seconds, 1 to 86400".into()),
-            Some(v)=>v.as_u64().ok_or_else(||"timeout_s must be an integer number of seconds, 1 to 86400".to_string())?,
+    fn validate_call(&self, call: &Value) -> Result<(String, u64, String), String> {
+        let raw = call
+            .get("arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("{}");
+        let parsed: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("arguments must be a JSON object ({e})"))?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| "arguments must be a JSON object".to_string())?;
+        let command = obj
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "the bash tool requires a `command` string".to_string())?
+            .to_string();
+        let default_timeout = self
+            .config
+            .get("bash_timeout_s")
+            .and_then(Value::as_u64)
+            .unwrap_or(bash::DEFAULT_TIMEOUT_S);
+        let timeout = match obj.get("timeout_s") {
+            None | Some(Value::Null) => default_timeout,
+            Some(v) if v.is_boolean() => {
+                return Err("timeout_s must be an integer number of seconds, 1 to 86400".into());
+            }
+            Some(v) => v.as_u64().ok_or_else(|| {
+                "timeout_s must be an integer number of seconds, 1 to 86400".to_string()
+            })?,
         };
-        if !(1..=MAX_TIMEOUT_S).contains(&timeout) { return Err(format!("timeout_s must be between 1 and 86400 seconds, got {timeout}")); }
-        let description=obj.get("description").and_then(Value::as_str).unwrap_or("").to_string();
-        Ok((command,timeout,description))
+        if !(1..=MAX_TIMEOUT_S).contains(&timeout) {
+            return Err(format!(
+                "timeout_s must be between 1 and 86400 seconds, got {timeout}"
+            ));
+        }
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Ok((command, timeout, description))
     }
 
-    fn credential(&mut self) -> Result<(Option<String>,String)> {
-        let mode=self.config.get("auth").and_then(Value::as_str).unwrap_or("auto");
-        if mode=="none" { return Ok((None,"none".into())); }
-        let envname=self.config.get("api_key_env").and_then(Value::as_str).unwrap_or(self.provider.api_key_env());
-        if matches!(mode,"auto"|"chatgpt") && self.provider.name()==providers::RESPONSES {
-            if let Some(t)=auth::Store::default().access_token() { return Ok((Some(t),"chatgpt".into())); }
+    fn credential(&mut self) -> Result<(Option<String>, String)> {
+        let mode = self
+            .config
+            .get("auth")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
+        if mode == "none" {
+            return Ok((None, "none".into()));
         }
-        if matches!(mode,"auto"|"api_key") || self.provider.name()!=providers::RESPONSES {
-            return Ok((auth::api_key(envname),"api_key".into()));
+        let envname = self
+            .config
+            .get("api_key_env")
+            .and_then(Value::as_str)
+            .unwrap_or(self.provider.api_key_env());
+        if matches!(mode, "auto" | "chatgpt")
+            && self.provider.name() == providers::RESPONSES
+            && let Some(t) = auth::Store::default().access_token()
+        {
+            return Ok((Some(t), "chatgpt".into()));
         }
-        Ok((None,"none".into()))
+        if matches!(mode, "auto" | "api_key") || self.provider.name() != providers::RESPONSES {
+            return Ok((auth::api_key(envname), "api_key".into()));
+        }
+        Ok((None, "none".into()))
     }
 
-    fn retryable(err:&ProviderError)->bool {
-        if matches!(err,ProviderError::Cancelled) { return false; }
-        if let Some(s)=err.status() { return matches!(s,408|409|429|500|502|503|504|529); }
-        matches!(err,ProviderError::StreamFailure{..}|ProviderError::StreamInterrupted(_)|ProviderError::Network(_))
+    fn retryable(err: &ProviderError) -> bool {
+        if matches!(err, ProviderError::Cancelled) {
+            return false;
+        }
+        if let Some(s) = err.status() {
+            return matches!(s, 408 | 409 | 429 | 500 | 502 | 503 | 504 | 529);
+        }
+        matches!(
+            err,
+            ProviderError::StreamFailure { .. }
+                | ProviderError::StreamInterrupted(_)
+                | ProviderError::Network(_)
+        )
     }
 
     async fn sleep_retry(&self, delay: Duration) -> bool {
-        tokio::select!{
+        tokio::select! {
             _=self.cancel.cancelled()=>false,
             _=tokio::time::sleep(delay)=>true,
         }
     }
 
-    fn cache_points(&self)->Vec<usize>{
+    fn cache_points(&self) -> Vec<usize> {
         // Anthropic prompt caching is explicit; for the other providers this list remains empty.
-        if self.provider.name()==providers::ANTHROPIC { vec![0,self.transcript.items.len().saturating_sub(1)] } else { Vec::new() }
+        if self.provider.name() == providers::ANTHROPIC {
+            vec![0, self.transcript.items.len().saturating_sub(1)]
+        } else {
+            Vec::new()
+        }
     }
 
-    async fn send_once(&mut self)->std::result::Result<Value,ProviderError>{
-        let (token,credential_kind)=self.credential().map_err(|e|ProviderError::Other(e.to_string()))?;
-        let (stream_tx,mut stream_rx)=unbounded_channel::<(String,Value)>();
-        let (request_tx,mut request_rx)=unbounded_channel();
-        let stream_flag=self.config.get("stream").and_then(Value::as_bool).unwrap_or(true);
-        let req=ProviderRequest{
-            cfg:self.config.clone(),
-            items:self.transcript.items.clone(),
-            prompt:self.prompt.clone(),
-            tools:vec![bash_tool_spec(self.provider.name()==providers::CHAT)],
-            session_id:self.root.file_name().and_then(|n|n.to_str()).unwrap_or("session").to_string(),
-            token,credential_kind,cancel:self.cancel.clone(),
-            stream_tx:if stream_flag{Some(stream_tx)}else{None},
-            request_tx:Some(request_tx),request_ends:Vec::new(),steer_inbox:Some(self.steer_inbox.clone()),steerable_interface:self.interactive,
+    async fn send_once(&mut self) -> std::result::Result<Value, ProviderError> {
+        let (token, credential_kind) = self
+            .credential()
+            .map_err(|e| ProviderError::Other(e.to_string()))?;
+        let (stream_tx, mut stream_rx) = unbounded_channel::<(String, Value)>();
+        let (request_tx, mut request_rx) = unbounded_channel();
+        let stream_flag = self
+            .config
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let req = ProviderRequest {
+            cfg: self.config.clone(),
+            items: self.transcript.items.clone(),
+            prompt: self.prompt.clone(),
+            tools: vec![bash_tool_spec(self.provider.name() == providers::CHAT)],
+            session_id: self
+                .root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("session")
+                .to_string(),
+            token,
+            credential_kind,
+            cancel: self.cancel.clone(),
+            stream_tx: if stream_flag { Some(stream_tx) } else { None },
+            request_tx: Some(request_tx),
+            request_ends: Vec::new(),
+            steer_inbox: Some(self.steer_inbox.clone()),
+            steerable_interface: self.interactive,
         };
-        let fut=self.provider.send(req);
+        let fut = self.provider.send(req);
         tokio::pin!(fut);
-        let result=loop{
-            tokio::select!{
+        let result = loop {
+            tokio::select! {
                 r=&mut fut=>break r,
                 Some((kind,data))=stream_rx.recv()=>{
                     if kind=="response.output_text.delta" { self.emit(json!({"type":"text","delta":data.get("delta").and_then(Value::as_str).unwrap_or("")})); }
@@ -182,126 +349,227 @@ impl Agent {
             }
         };
         drop(stream_rx);
-        while let Ok((body,key,cache))=request_rx.try_recv() {
+        while let Ok((body, key, cache)) = request_rx.try_recv() {
             let points = cache.or_else(|| Some(self.cache_points()));
-            if let Some(t)=&mut self.trace { let _=t.record_request(&body,&key,self.turn,points); }
+            if let Some(t) = &mut self.trace {
+                let _ = t.record_request(&body, &key, self.turn, points);
+            }
         }
         result
     }
 
-    fn rollback_after_reject(&mut self, status:u16, body:&str)->bool {
-        let before_len=self.transcript.items.len();
-        let good_len=self.transcript.last_good_items().map(|g|g.len()).unwrap_or(0).min(before_len);
+    fn rollback_after_reject(&mut self, status: u16, body: &str) -> bool {
+        let before_len = self.transcript.items.len();
+        let good_len = self
+            .transcript
+            .last_good_items()
+            .map(|g| g.len())
+            .unwrap_or(0)
+            .min(before_len);
         if self.transcript.rollback_preserving_tail(good_len).is_some() {
             self.queue_note(format!("[harness] The API rejected the edited context with HTTP {status}: {}. The last valid context was restored; the newest user input and completed tool results were preserved.", body.chars().take(500).collect::<String>()));
             true
-        } else { false }
+        } else {
+            false
+        }
     }
 
-    async fn send_with_recovery(&mut self)->Result<Value>{
-        let started=Instant::now();
-        let budget=self.config.get("retry_budget_s").and_then(Value::as_u64).map(Duration::from_secs);
-        let max_retries=self.config.get("request_max_retries").and_then(Value::as_u64).unwrap_or(4).max(1);
-        let mut attempt=0u64;
-        loop{
-            attempt+=1;
-            self.model_calls+=1;
+    async fn send_with_recovery(&mut self) -> Result<Value> {
+        let started = Instant::now();
+        let budget = self
+            .config
+            .get("retry_budget_s")
+            .and_then(Value::as_u64)
+            .map(Duration::from_secs);
+        let max_retries = self
+            .config
+            .get("request_max_retries")
+            .and_then(Value::as_u64)
+            .unwrap_or(4)
+            .max(1);
+        let mut attempt = 0u64;
+        loop {
+            attempt += 1;
+            self.model_calls += 1;
             self.emit(json!({"type":"model_call","turn":self.turn}));
-            match self.send_once().await{
-                Ok(resp)=>return Ok(resp),
-                Err(err)=>{
-                    if matches!(err,ProviderError::Cancelled)||self.cancel.is_cancelled(){self.status="cancelled".into();anyhow::bail!("cancelled")}
-                    if let Some(status)=err.status().filter(|s|matches!(*s,400|422)) {
-                        let body=err.body();
-                        let mut recovered=false;
-                        if body.contains("encrypted reasoning")||body.contains("reasoning item")||body.contains("encrypted_content") {
-                            if self.provider.strip_reasoning(&mut self.transcript.items)>0 {
-                                self.queue_note("[harness] Encrypted reasoning items were removed because the API rejected them.");recovered=true;
-                            }
+            match self.send_once().await {
+                Ok(resp) => return Ok(resp),
+                Err(err) => {
+                    if matches!(err, ProviderError::Cancelled) || self.cancel.is_cancelled() {
+                        self.status = "cancelled".into();
+                        anyhow::bail!("cancelled")
+                    }
+                    if let Some(status) = err.status().filter(|s| matches!(*s, 400 | 422)) {
+                        let body = err.body();
+                        let mut recovered = false;
+                        if (body.contains("encrypted reasoning")
+                            || body.contains("reasoning item")
+                            || body.contains("encrypted_content"))
+                            && self.provider.strip_reasoning(&mut self.transcript.items) > 0
+                        {
+                            self.queue_note("[harness] Encrypted reasoning items were removed because the API rejected them.");
+                            recovered = true;
                         }
-                        if !recovered && (body.contains("image")||body.contains("invalid_image")) {
-                            if self.provider.strip_images(&mut self.transcript.items)>0 {
-                                self.queue_note("[harness] Attached images were removed because the API rejected them as invalid image data.");recovered=true;
-                            }
+                        if !recovered
+                            && (body.contains("image") || body.contains("invalid_image"))
+                            && self.provider.strip_images(&mut self.transcript.items) > 0
+                        {
+                            self.queue_note("[harness] Attached images were removed because the API rejected them as invalid image data.");
+                            recovered = true;
                         }
-                        if !recovered && self.rollback_after_reject(status,body) { recovered=true; }
-                        if !recovered { self.status="error".into(); anyhow::bail!("HTTP {status}: {}",err.body()); }
+                        if !recovered && self.rollback_after_reject(status, body) {
+                            recovered = true;
+                        }
+                        if !recovered {
+                            self.status = "error".into();
+                            anyhow::bail!("HTTP {status}: {}", err.body());
+                        }
                         continue;
                     }
-                    if let ProviderError::StreamFailure{code,body,..}=&err {
-                        if code.as_deref()==Some("content_filter")||body.contains("content_filter") {
-                            self.queue_note("[harness] The provider's safety classifier refused the previous response. Continue without repeating the refused content.");
-                            continue;
-                        }
+                    if let ProviderError::StreamFailure { code, body, .. } = &err
+                        && (code.as_deref() == Some("content_filter")
+                            || body.contains("content_filter"))
+                    {
+                        self.queue_note("[harness] The provider's safety classifier refused the previous response. Continue without repeating the refused content.");
+                        continue;
                     }
-                    if !Self::retryable(&err)||attempt>=max_retries { self.status="error".into(); anyhow::bail!(err.to_string()); }
-                    if let Some(b)=budget { if started.elapsed()>=b { self.status="error".into();anyhow::bail!("retry budget exhausted: {err}"); } }
-                    let backoff=err.retry_after().unwrap_or_else(||(0.5f64*2f64.powi((attempt-1).min(6) as i32)).min(60.0));
-                    let jitter=rand::random::<f64>()*0.25;
+                    if !Self::retryable(&err) || attempt >= max_retries {
+                        self.status = "error".into();
+                        anyhow::bail!(err.to_string());
+                    }
+                    if let Some(b) = budget
+                        && started.elapsed() >= b
+                    {
+                        self.status = "error".into();
+                        anyhow::bail!("retry budget exhausted: {err}");
+                    }
+                    let backoff = err.retry_after().unwrap_or_else(|| {
+                        (0.5f64 * 2f64.powi((attempt - 1).min(6) as i32)).min(60.0)
+                    });
+                    let jitter = rand::random::<f64>() * 0.25;
                     self.emit(json!({"type":"retry","attempt":attempt,"delay_s":backoff+jitter,"error":err.to_string()}));
-                    if !self.sleep_retry(Duration::from_secs_f64(backoff+jitter)).await { self.status="cancelled".into();anyhow::bail!("cancelled") }
+                    if !self
+                        .sleep_retry(Duration::from_secs_f64(backoff + jitter))
+                        .await
+                    {
+                        self.status = "cancelled".into();
+                        anyhow::bail!("cancelled")
+                    }
                 }
             }
         }
     }
 
     fn append_status_note(&mut self) {
-        if self.config.get("status_line").and_then(Value::as_bool)==Some(false) { return; }
-        let context=compaction::estimate(&json!(self.transcript.items));
-        let window=self.config.get("context_window").and_then(Value::as_u64);
-        let cost=if self.cost_usd>0.0 { format!(" | ${:.4}",self.cost_usd) } else { String::new() };
-        let win=window.map(|w|format!(" / {w}")).unwrap_or_default();
-        let elapsed=self.started.elapsed().as_secs()/60;
+        if self.config.get("status_line").and_then(Value::as_bool) == Some(false) {
+            return;
+        }
+        let context = compaction::estimate(&json!(self.transcript.items));
+        let window = self.config.get("context_window").and_then(Value::as_u64);
+        let cost = if self.cost_usd > 0.0 {
+            format!(" | ${:.4}", self.cost_usd)
+        } else {
+            String::new()
+        };
+        let win = window.map(|w| format!(" / {w}")).unwrap_or_default();
+        let elapsed = self.started.elapsed().as_secs() / 60;
         self.provider.add_note(&mut self.transcript.items,&format!("[harness] turn {} | context {}{} tokens | total in {} (cached {}) out {} | {} min elapsed{}",self.turn,context,win,self.usage.input,self.usage.cached,self.usage.output,elapsed,cost));
     }
 
-    async fn execute_call(&mut self,call:&Value,hooks:&HookRunner)->Value{
-        self.tool_calls+=1;
-        let name=call.get("name").and_then(Value::as_str).unwrap_or("bash");
-        let call_id=call.get("call_id").and_then(Value::as_str).unwrap_or("");
-        if name!="bash" {
-            return self.provider.tool_result(call_id,&format!("[harness] unknown tool `{name}`: only `bash` is available"));
+    async fn execute_call(&mut self, call: &Value, hooks: &HookRunner) -> Value {
+        self.tool_calls += 1;
+        let name = call.get("name").and_then(Value::as_str).unwrap_or("bash");
+        let call_id = call.get("call_id").and_then(Value::as_str).unwrap_or("");
+        if name != "bash" {
+            return self.provider.tool_result(
+                call_id,
+                &format!("[harness] unknown tool `{name}`: only `bash` is available"),
+            );
         }
-        let (command,timeout,description)=match self.validate_call(call){
-            Ok(v)=>v,
-            Err(e)=>{
-                let out=format!("[harness] invalid bash arguments: {e}");
-                return self.provider.tool_result(call_id,&out);
+        let (command, timeout, description) = match self.validate_call(call) {
+            Ok(v) => v,
+            Err(e) => {
+                let out = format!("[harness] invalid bash arguments: {e}");
+                return self.provider.tool_result(call_id, &out);
             }
         };
         self.emit(json!({"type":"tool_start","name":"bash","args":{"command":command,"timeout_s":timeout,"description":description}}));
-        let payload=json!({"command":command,"timeout_s":timeout,"description":description});
-        let pre=hooks.run("pre_bash",payload.clone(),Some(&self.cancel));
+        let payload = json!({"command":command,"timeout_s":timeout,"description":description});
+        let pre = hooks.run("pre_bash", payload.clone(), Some(&self.cancel));
         if pre.blocked {
-            let result=format!("[harness] bash blocked by pre_bash hook: {}",pre.reason.unwrap_or_default());
+            let result = format!(
+                "[harness] bash blocked by pre_bash hook: {}",
+                pre.reason.unwrap_or_default()
+            );
             self.emit(json!({"type":"tool_end","name":"bash","result":result}));
-            return self.provider.tool_result(call_id,&result);
+            return self.provider.tool_result(call_id, &result);
         }
-        let n=self.tool_calls;
-        let outpath=self.root.join("log").join("outputs").join(format!("t{:03}_c{}.txt",self.turn,n));
-        let mut env=std::env::vars().collect::<std::collections::HashMap<_,_>>();
-        env.insert("FREEHAND_HOME".into(),fs_util::freehand_home().to_string_lossy().into_owned());
-        env.insert("FREEHAND_SESSION".into(),self.root.to_string_lossy().into_owned());
-        let env=bash::filter_env(&env,self.config.get("shell_environment_policy"));
-        let outcome=bash::execute_async(command.clone(),timeout,self.workdir(),outpath,env,self.cancel.clone()).await;
-        let text=match outcome{
-            Ok(o)=>{
-                let body=if o.killed { format!("{}[killed after {}s]",o.output,timeout) } else { format!("{}[exit {}, {:.1}s]",o.output,o.exit_code,o.duration_s) };
-                let maxchars=self.config.get("tool_output_max_chars").and_then(Value::as_u64).unwrap_or(40000) as usize;
-                bash::truncate_middle(&body,maxchars,Some(&o.full_output_path))
-            },
-            Err(e)=>format!("[harness] bash execution failed: {e}"),
+        let n = self.tool_calls;
+        let outpath = self
+            .root
+            .join("log")
+            .join("outputs")
+            .join(format!("t{:03}_c{}.txt", self.turn, n));
+        let mut env = std::env::vars().collect::<std::collections::HashMap<_, _>>();
+        env.insert(
+            "FREEHAND_HOME".into(),
+            fs_util::freehand_home().to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "FREEHAND_SESSION".into(),
+            self.root.to_string_lossy().into_owned(),
+        );
+        let env = bash::filter_env(&env, self.config.get("shell_environment_policy"));
+        let outcome = bash::execute_async(
+            command.clone(),
+            timeout,
+            self.workdir(),
+            outpath,
+            env,
+            self.cancel.clone(),
+        )
+        .await;
+        let text = match outcome {
+            Ok(o) => {
+                let body = if o.killed {
+                    format!("{}[killed after {}s]", o.output, timeout)
+                } else {
+                    format!("{}[exit {}, {:.1}s]", o.output, o.exit_code, o.duration_s)
+                };
+                let maxchars = self
+                    .config
+                    .get("tool_output_max_chars")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(40000) as usize;
+                bash::truncate_middle(&body, maxchars, Some(&o.full_output_path))
+            }
+            Err(e) => format!("[harness] bash execution failed: {e}"),
         };
-        hooks.run("post_bash",json!({"command":command,"output":text}),Some(&self.cancel));
+        hooks.run(
+            "post_bash",
+            json!({"command":command,"output":text}),
+            Some(&self.cancel),
+        );
         self.emit(json!({"type":"tool_end","name":"bash","result":text}));
-        self.provider.tool_result(call_id,&text)
+        self.provider.tool_result(call_id, &text)
     }
 
-    pub async fn run(&mut self,max_turns:Option<usize>)->Result<String>{
-        let hooks=HookRunner::from_config(&self.config,self.workdir());
-        hooks.run("on_session_start",json!({"session":self.root}),Some(&self.cancel));
-        let limit=max_turns.or_else(||self.config.get("max_turns").and_then(Value::as_u64).map(|v|v as usize)).unwrap_or(1000);
-        let mut empty_streak=0usize;
+    pub async fn run(&mut self, max_turns: Option<usize>) -> Result<String> {
+        let hooks = HookRunner::from_config(&self.config, self.workdir());
+        hooks.run(
+            "on_session_start",
+            json!({"session":self.root}),
+            Some(&self.cancel),
+        );
+        let limit = max_turns
+            .or_else(|| {
+                self.config
+                    .get("max_turns")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+            })
+            .unwrap_or(1000);
+        let mut empty_streak = 0usize;
         let result:Result<String>=async{
             while self.turn<limit {
                 if self.cancel.is_cancelled(){self.status="cancelled".into();anyhow::bail!("cancelled")}
@@ -383,27 +651,37 @@ impl Agent {
         }.await;
         if result.is_err() {
             // Close any open calls so the next run starts with a pair-valid transcript.
-            let open=self.provider.open_calls(&self.transcript.items);
+            let open = self.provider.open_calls(&self.transcript.items);
             if !open.is_empty() {
-                let note="[harness] tool call interrupted before completion";
-                let added=self.provider.pair_calls(&mut self.transcript.items,note);
-                if added>0 { self.queue_note(note); }
+                let note = "[harness] tool call interrupted before completion";
+                let added = self.provider.pair_calls(&mut self.transcript.items, note);
+                if added > 0 {
+                    self.queue_note(note);
+                }
             }
-            let _=self.transcript.save(false);
+            let _ = self.transcript.save(false);
         }
         result
     }
 
-    fn account_usage(&mut self,usage:&Value){
-        let u=canonical_usage(usage);
-        self.usage.input+=u.input;self.usage.cached+=u.cached;self.usage.cache_write+=u.cache_write;self.usage.output+=u.output;self.usage.reasoning+=u.reasoning;
-        let model=self.config.get("model").and_then(Value::as_str).unwrap_or("");
-        if let Some(pricing)=meter::pricing_for(model,self.config.get("pricing_per_token")) {
-            self.cost_usd+=meter::cost_for(&pricing,u.input,u.cached,u.cache_write,u.output);
+    fn account_usage(&mut self, usage: &Value) {
+        let u = canonical_usage(usage);
+        self.usage.input += u.input;
+        self.usage.cached += u.cached;
+        self.usage.cache_write += u.cache_write;
+        self.usage.output += u.output;
+        self.usage.reasoning += u.reasoning;
+        let model = self
+            .config
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(pricing) = meter::pricing_for(model, self.config.get("pricing_per_token")) {
+            self.cost_usd += meter::cost_for(&pricing, u.input, u.cached, u.cache_write, u.output);
         }
     }
 
-    pub fn usage_json(&self)->Value{
+    pub fn usage_json(&self) -> Value {
         json!({"model_calls":self.model_calls,"tool_calls":self.tool_calls,"input_tokens":self.usage.input,"cached_tokens":self.usage.cached,"cache_write_tokens":self.usage.cache_write,"output_tokens":self.usage.output,"cost_usd":self.cost_usd})
     }
 }

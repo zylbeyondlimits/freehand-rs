@@ -1,5 +1,5 @@
-use anyhow::{bail, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
@@ -13,37 +13,68 @@ pub fn defaults() -> Value {
 }
 
 fn budget(obj: &serde_json::Map<String, Value>, key: &str, positive: bool) -> Result<()> {
-    let Some(v) = obj.get(key) else { return Ok(()); };
-    if key == "threshold_tokens" && v.is_null() { return Ok(()); }
-    let ok = v.as_u64().is_some_and(|n| if positive { n >= 1 } else { true } && n <= (1u64 << 53) - 1);
+    let Some(v) = obj.get(key) else {
+        return Ok(());
+    };
+    if key == "threshold_tokens" && v.is_null() {
+        return Ok(());
+    }
+    let ok = v
+        .as_u64()
+        .is_some_and(|n| if positive { n >= 1 } else { true } && n < (1u64 << 53));
     if !ok || v.is_boolean() {
-        bail!("compaction.{key} must be a {} safe integer", if positive { "positive" } else { "non-negative" });
+        bail!(
+            "compaction.{key} must be a {} safe integer",
+            if positive { "positive" } else { "non-negative" }
+        );
     }
     Ok(())
 }
 
 pub fn validate(value: Option<&Value>) -> Result<Value> {
-    let Some(value) = value else { return Ok(json!({})); };
-    if value.is_null() { return Ok(json!({})); }
-    let Some(obj) = value.as_object() else { bail!("compaction must be a JSON object"); };
+    let Some(value) = value else {
+        return Ok(json!({}));
+    };
+    if value.is_null() {
+        return Ok(json!({}));
+    }
+    let Some(obj) = value.as_object() else {
+        bail!("compaction must be a JSON object");
+    };
     for key in obj.keys() {
-        if !["enabled", "threshold_tokens", "reserve_tokens", "keep_recent_tokens", "model_overrides"].contains(&key.as_str()) {
+        if ![
+            "enabled",
+            "threshold_tokens",
+            "reserve_tokens",
+            "keep_recent_tokens",
+            "model_overrides",
+        ]
+        .contains(&key.as_str())
+        {
             bail!("unknown compaction setting");
         }
     }
-    if let Some(v) = obj.get("enabled") {
-        if !v.is_boolean() { bail!("compaction.enabled must be true or false"); }
+    if let Some(v) = obj.get("enabled")
+        && !v.is_boolean()
+    {
+        bail!("compaction.enabled must be true or false");
     }
     budget(obj, "threshold_tokens", true)?;
     budget(obj, "reserve_tokens", false)?;
     budget(obj, "keep_recent_tokens", false)?;
     if let Some(ov) = obj.get("model_overrides") {
-        let Some(map) = ov.as_object() else { bail!("compaction.model_overrides must be an object"); };
+        let Some(map) = ov.as_object() else {
+            bail!("compaction.model_overrides must be an object");
+        };
         for (key, entry) in map {
-            if !key.contains('/') || !entry.is_object() { bail!("compaction.model_overrides uses provider/model keys and object values"); }
+            if !key.contains('/') || !entry.is_object() {
+                bail!("compaction.model_overrides uses provider/model keys and object values");
+            }
             let e = entry.as_object().unwrap();
             for k in e.keys() {
-                if !["threshold_tokens", "reserve_tokens", "keep_recent_tokens"].contains(&k.as_str()) {
+                if !["threshold_tokens", "reserve_tokens", "keep_recent_tokens"]
+                    .contains(&k.as_str())
+                {
                     bail!("model compaction overrides only accept token budgets");
                 }
             }
@@ -60,11 +91,25 @@ pub fn settings(cfg: &Value) -> Value {
     let mut result = defaults();
     if let (Some(dst), Some(src)) = (result.as_object_mut(), value.as_object()) {
         for (k, v) in src {
-            if k != "model_overrides" { dst.insert(k.clone(), v.clone()); }
+            if k != "model_overrides" {
+                dst.insert(k.clone(), v.clone());
+            }
         }
-        let key = format!("{}/{}", cfg.get("provider").and_then(Value::as_str).unwrap_or("openai-responses"), cfg.get("model").and_then(Value::as_str).unwrap_or(""));
-        if let Some(ov) = src.get("model_overrides").and_then(|m| m.get(&key)).and_then(Value::as_object) {
-            for (k, v) in ov { dst.insert(k.clone(), v.clone()); }
+        let key = format!(
+            "{}/{}",
+            cfg.get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("openai-responses"),
+            cfg.get("model").and_then(Value::as_str).unwrap_or("")
+        );
+        if let Some(ov) = src
+            .get("model_overrides")
+            .and_then(|m| m.get(&key))
+            .and_then(Value::as_object)
+        {
+            for (k, v) in ov {
+                dst.insert(k.clone(), v.clone());
+            }
         }
     }
     result
@@ -72,25 +117,54 @@ pub fn settings(cfg: &Value) -> Value {
 
 pub fn threshold(cfg: &Value, resolved: &Value) -> Option<u64> {
     let fixed = resolved.get("threshold_tokens").and_then(Value::as_u64);
-    if let Some(window) = cfg.get("context_window").and_then(Value::as_u64).filter(|w| *w > 0) {
-        let reserve = resolved.get("reserve_tokens").and_then(Value::as_u64).unwrap_or(16384);
+    if let Some(window) = cfg
+        .get("context_window")
+        .and_then(Value::as_u64)
+        .filter(|w| *w > 0)
+    {
+        let reserve = resolved
+            .get("reserve_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(16384);
         let limit = window.saturating_sub(reserve).max(1);
         Some(fixed.map_or(limit, |f| f.min(limit)))
-    } else { fixed }
+    } else {
+        fixed
+    }
 }
 
 pub fn text(content: &Value) -> String {
-    if let Some(s) = content.as_str() { return s.to_string(); }
-    content.as_array().map(|parts| parts.iter().filter_map(|p| {
-        let kind = p.get("type").and_then(Value::as_str);
-        if matches!(kind, Some("text" | "input_text" | "output_text")) { p.get("text").and_then(Value::as_str).map(str::to_string) } else { None }
-    }).collect()).unwrap_or_default()
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    content
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|p| {
+                    let kind = p.get("type").and_then(Value::as_str);
+                    if matches!(kind, Some("text" | "input_text" | "output_text")) {
+                        p.get("text").and_then(Value::as_str).map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn weighted_chars(s: &str) -> f64 {
-    s.graphemes(true).map(|g| {
-        if g.chars().any(|c| (c as u32) > 0x7f) { 2.6667 } else { 1.0 }
-    }).sum()
+    s.graphemes(true)
+        .map(|g| {
+            if g.chars().any(|c| (c as u32) > 0x7f) {
+                2.6667
+            } else {
+                1.0
+            }
+        })
+        .sum()
 }
 
 fn chars(value: &Value) -> f64 {
@@ -98,9 +172,19 @@ fn chars(value: &Value) -> f64 {
         Value::String(s) => weighted_chars(s),
         Value::Array(a) => a.iter().map(chars).sum(),
         Value::Object(o) => {
-            if matches!(o.get("type").and_then(Value::as_str), Some("image" | "input_image" | "image_url")) { return 4800.0; }
-            o.iter().filter(|(k, _)| !["id", "signature", "encrypted_content", "thought_signature"].contains(&k.as_str()))
-                .map(|(_, v)| chars(v)).sum()
+            if matches!(
+                o.get("type").and_then(Value::as_str),
+                Some("image" | "input_image" | "image_url")
+            ) {
+                return 4800.0;
+            }
+            o.iter()
+                .filter(|(k, _)| {
+                    !["id", "signature", "encrypted_content", "thought_signature"]
+                        .contains(&k.as_str())
+                })
+                .map(|(_, v)| chars(v))
+                .sum()
         }
         _ => 0.0,
     }
@@ -121,23 +205,41 @@ pub fn fingerprint(value: &Value) -> String {
 pub fn calls_and_results(item: &Value) -> (Vec<String>, Vec<String>) {
     let mut calls = Vec::new();
     let mut results = Vec::new();
-    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-        if let Some(id) = item.get("call_id").and_then(Value::as_str) { calls.push(id.into()); }
+    if item.get("type").and_then(Value::as_str) == Some("function_call")
+        && let Some(id) = item.get("call_id").and_then(Value::as_str)
+    {
+        calls.push(id.into());
     }
-    if item.get("type").and_then(Value::as_str) == Some("function_call_output") {
-        if let Some(id) = item.get("call_id").and_then(Value::as_str) { results.push(id.into()); }
+    if item.get("type").and_then(Value::as_str) == Some("function_call_output")
+        && let Some(id) = item.get("call_id").and_then(Value::as_str)
+    {
+        results.push(id.into());
     }
-    if item.get("role").and_then(Value::as_str) == Some("tool") {
-        if let Some(id) = item.get("tool_call_id").and_then(Value::as_str) { results.push(id.into()); }
+    if item.get("role").and_then(Value::as_str) == Some("tool")
+        && let Some(id) = item.get("tool_call_id").and_then(Value::as_str)
+    {
+        results.push(id.into());
     }
     if let Some(arr) = item.get("tool_calls").and_then(Value::as_array) {
-        for c in arr { if let Some(id) = c.get("id").and_then(Value::as_str) { calls.push(id.into()); } }
+        for c in arr {
+            if let Some(id) = c.get("id").and_then(Value::as_str) {
+                calls.push(id.into());
+            }
+        }
     }
     if let Some(arr) = item.get("content").and_then(Value::as_array) {
         for b in arr {
             match b.get("type").and_then(Value::as_str) {
-                Some("tool_use") => if let Some(id) = b.get("id").and_then(Value::as_str) { calls.push(id.into()); },
-                Some("tool_result") => if let Some(id) = b.get("tool_use_id").and_then(Value::as_str) { results.push(id.into()); },
+                Some("tool_use") => {
+                    if let Some(id) = b.get("id").and_then(Value::as_str) {
+                        calls.push(id.into());
+                    }
+                }
+                Some("tool_result") => {
+                    if let Some(id) = b.get("tool_use_id").and_then(Value::as_str) {
+                        results.push(id.into());
+                    }
+                }
                 _ => {}
             }
         }
@@ -146,7 +248,8 @@ pub fn calls_and_results(item: &Value) -> (Vec<String>, Vec<String>) {
 }
 
 pub fn user_start(item: &Value) -> bool {
-    item.get("role").and_then(Value::as_str) == Some("user") && calls_and_results(item).1.is_empty()
+    item.get("role").and_then(Value::as_str) == Some("user")
+        && calls_and_results(item).1.is_empty()
         && !text(item.get("content").unwrap_or(&Value::Null)).starts_with("[harness]")
         && !text(item.get("content").unwrap_or(&Value::Null)).starts_with(PREFIX)
 }
@@ -156,10 +259,31 @@ pub fn serialize(items: &[Value]) -> String {
     for item in items {
         match item.get("type").and_then(Value::as_str) {
             Some("reasoning") => {}
-            Some("function_call") => lines.push(format!("[Assistant tool call]: {}({})", item.get("name").and_then(Value::as_str).unwrap_or(""), item.get("arguments").and_then(Value::as_str).unwrap_or("{}"))),
+            Some("function_call") => lines.push(format!(
+                "[Assistant tool call]: {}({})",
+                item.get("name").and_then(Value::as_str).unwrap_or(""),
+                item.get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}")
+            )),
             Some("function_call_output") => {
-                let mut output = item.get("output").map(|v| if v.is_string() { v.as_str().unwrap().to_string() } else { text(v) }).unwrap_or_default();
-                if output.len() > 2000 { output = format!("{}\n[... {} more characters truncated]", &output[..2000], output.len()-2000); }
+                let mut output = item
+                    .get("output")
+                    .map(|v| {
+                        if v.is_string() {
+                            v.as_str().unwrap().to_string()
+                        } else {
+                            text(v)
+                        }
+                    })
+                    .unwrap_or_default();
+                if output.len() > 2000 {
+                    output = format!(
+                        "{}\n[... {} more characters truncated]",
+                        &output[..2000],
+                        output.len() - 2000
+                    );
+                }
                 lines.push("[Tool result]: ".to_string() + &output);
             }
             _ => {
@@ -167,7 +291,9 @@ pub fn serialize(items: &[Value]) -> String {
                 if !content.is_empty() {
                     let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
                     let mut role = role.to_string();
-                    if let Some(c) = role.get_mut(0..1) { c.make_ascii_uppercase(); }
+                    if let Some(c) = role.get_mut(0..1) {
+                        c.make_ascii_uppercase();
+                    }
                     lines.push(format!("[{role}]: {content}"));
                 }
             }
@@ -178,7 +304,9 @@ pub fn serialize(items: &[Value]) -> String {
 
 pub fn prompt(items: &[Value], previous: &str, split: bool) -> String {
     let mut out = format!("<conversation>\n{}\n</conversation>\n\n", serialize(items));
-    if !previous.is_empty() { out += &format!("<previous-summary>\n{previous}\n</previous-summary>\n\n"); }
+    if !previous.is_empty() {
+        out += &format!("<previous-summary>\n{previous}\n</previous-summary>\n\n");
+    }
     out += if split { SPLIT_FORMAT } else { FORMAT };
     out
 }

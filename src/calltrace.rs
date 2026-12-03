@@ -1,6 +1,6 @@
 use crate::fs_util;
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -14,61 +14,100 @@ pub struct CallTrace {
 
 impl CallTrace {
     pub fn new(session_root: &Path) -> Result<Option<Self>> {
-        let home=fs_util::freehand_home();
-        let dir=if session_root.parent().and_then(|p|p.file_name()).is_some_and(|n|n=="sessions") {
-            let id=session_root.file_name().and_then(|n|n.to_str()).unwrap_or("session");
+        let home = fs_util::freehand_home();
+        let dir = if session_root
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == "sessions")
+        {
+            let id = session_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("session");
             home.join("trace").join(id)
         } else {
-            let name=session_root.file_name().and_then(|n|n.to_str()).unwrap_or("session");
-            session_root.parent().unwrap_or(Path::new(".")).join(format!(".{name}.trace"))
+            let name = session_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("session");
+            session_root
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join(format!(".{name}.trace"))
         };
         fs::create_dir_all(&dir)?;
-        let mut me=Self{dir,request_n:0,blobs:HashMap::new()};
+        let mut me = Self {
+            dir,
+            request_n: 0,
+            blobs: HashMap::new(),
+        };
         me.rebuild_index();
         Ok(Some(me))
     }
     fn rebuild_index(&mut self) {
-        let path=self.dir.join("blobs.jsonl");
-        if let Ok(file)=fs::File::open(path) {
+        let path = self.dir.join("blobs.jsonl");
+        if let Ok(file) = fs::File::open(path) {
             for line in BufReader::new(file).lines().map_while(Result::ok) {
-                if let Ok(v)=serde_json::from_str::<Value>(&line) {
-                    if let Some(h)=v.get("h").and_then(Value::as_str) { self.blobs.insert(h.to_string(),self.blobs.len()); }
+                if let Ok(v) = serde_json::from_str::<Value>(&line)
+                    && let Some(h) = v.get("h").and_then(Value::as_str)
+                {
+                    self.blobs.insert(h.to_string(), self.blobs.len());
                 }
             }
         }
-        if let Ok(file)=fs::File::open(self.dir.join("requests.jsonl")) {
-            self.request_n=BufReader::new(file).lines().map_while(Result::ok).filter(|l|l.contains("\"kind\":\"request\"")).count();
+        if let Ok(file) = fs::File::open(self.dir.join("requests.jsonl")) {
+            self.request_n = BufReader::new(file)
+                .lines()
+                .map_while(Result::ok)
+                .filter(|l| l.contains("\"kind\":\"request\""))
+                .count();
         }
     }
     fn blob(&mut self, file: &mut fs::File, value: &Value) -> Result<String> {
-        let h=fs_util::sha256_hex(serde_json::to_string(value)?.as_bytes());
+        let h = fs_util::sha256_hex(serde_json::to_string(value)?.as_bytes());
         if !self.blobs.contains_key(&h) {
-            let line=serde_json::to_string(&json!({"h":h,"v":value}))?+"\n";
+            let line = serde_json::to_string(&json!({"h":h,"v":value}))? + "\n";
             file.write_all(line.as_bytes())?;
             file.flush()?;
-            self.blobs.insert(h.clone(),self.blobs.len());
+            self.blobs.insert(h.clone(), self.blobs.len());
         }
         Ok(h)
     }
-    pub fn record_request(&mut self, body: &Value, key: &str, turn: usize, cache_points: Option<Vec<usize>>) -> Result<()> {
-        self.request_n+=1;
-        let raw=serde_json::to_vec(body)?;
-        let mut blobs=fs::OpenOptions::new().create(true).append(true).open(self.dir.join("blobs.jsonl"))?;
-        let mut entries=Vec::new();
-        if let Some(arr)=body.get(key).and_then(Value::as_array) {
-            for v in arr { entries.push(self.blob(&mut blobs,v)?); }
+    pub fn record_request(
+        &mut self,
+        body: &Value,
+        key: &str,
+        turn: usize,
+        cache_points: Option<Vec<usize>>,
+    ) -> Result<()> {
+        self.request_n += 1;
+        let raw = serde_json::to_vec(body)?;
+        let mut blobs = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("blobs.jsonl"))?;
+        let mut entries = Vec::new();
+        if let Some(arr) = body.get(key).and_then(Value::as_array) {
+            for v in arr {
+                entries.push(self.blob(&mut blobs, v)?);
+            }
         }
-        let mut rec=json!({"n":self.request_n,"kind":"request","ts":chrono::Utc::now().to_rfc3339(),"turn":turn,"key":key,"raw":body,"sha":fs_util::sha256_hex(&raw),"bytes":raw.len(),"items":entries});
-        if let Some(points)=cache_points { rec["cache_points"]=json!(points); }
+        let mut rec = json!({"n":self.request_n,"kind":"request","ts":chrono::Utc::now().to_rfc3339(),"turn":turn,"key":key,"raw":body,"sha":fs_util::sha256_hex(&raw),"bytes":raw.len(),"items":entries});
+        if let Some(points) = cache_points {
+            rec["cache_points"] = json!(points);
+        }
         self.append(&rec)
     }
     pub fn record(&mut self, kind: &str, turn: usize, data: Value) -> Result<()> {
-        let rec=json!({"kind":kind,"ts":chrono::Utc::now().to_rfc3339(),"turn":turn,"data":data});
+        let rec = json!({"kind":kind,"ts":chrono::Utc::now().to_rfc3339(),"turn":turn,"data":data});
         self.append(&rec)
     }
     fn append(&mut self, rec: &Value) -> Result<()> {
-        let mut file=fs::OpenOptions::new().create(true).append(true).open(self.dir.join("requests.jsonl"))?;
-        serde_json::to_writer(&mut file,rec)?;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("requests.jsonl"))?;
+        serde_json::to_writer(&mut file, rec)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         Ok(())
@@ -76,41 +115,70 @@ impl CallTrace {
 }
 
 #[derive(Debug)]
-pub struct VerifyResult { pub total: usize, pub exact: usize, pub bad: Vec<usize> }
-
-pub fn verify(dir: &Path) -> Result<VerifyResult> {
-    let mut total=0;let mut exact=0;let mut bad=Vec::new();
-    let file=fs::File::open(dir.join("requests.jsonl")).with_context(||format!("open {}",dir.join("requests.jsonl").display()))?;
-    for line in BufReader::new(file).lines() {
-        let line=line?; if line.trim().is_empty(){continue}
-        let rec:Value=serde_json::from_str(&line)?;
-        if rec.get("kind").and_then(Value::as_str)!=Some("request"){continue}
-        total+=1;
-        let n=rec.get("n").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let ok=if let (Some(raw),Some(sha))=(rec.get("raw"),rec.get("sha").and_then(Value::as_str)) {
-            serde_json::to_vec(raw).ok().map(|b|fs_util::sha256_hex(&b)==sha).unwrap_or(false)
-        } else { false };
-        if ok { exact+=1 } else { bad.push(n) }
-    }
-    Ok(VerifyResult{total,exact,bad})
+pub struct VerifyResult {
+    pub total: usize,
+    pub exact: usize,
+    pub bad: Vec<usize>,
 }
 
-pub fn latest_trace(cwd:&Path)->Option<PathBuf>{
-    let sessions=fs_util::freehand_home().join("sessions");
-    let mut best:Option<(std::time::SystemTime,PathBuf)>=None;
-    if let Ok(rd)=fs::read_dir(&sessions){
-        for e in rd.flatten(){
-            let root=e.path();
-            let cfg=fs::read_to_string(root.join("config.json")).ok().and_then(|t|serde_json::from_str::<Value>(&t).ok());
-            let same=cfg.and_then(|c|c.get("workdir").and_then(Value::as_str).map(str::to_string)).is_some_and(|w|fs_util::canonicalize(Path::new(&w))==fs_util::canonicalize(cwd));
+pub fn verify(dir: &Path) -> Result<VerifyResult> {
+    let mut total = 0;
+    let mut exact = 0;
+    let mut bad = Vec::new();
+    let file = fs::File::open(dir.join("requests.jsonl"))
+        .with_context(|| format!("open {}", dir.join("requests.jsonl").display()))?;
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let rec: Value = serde_json::from_str(&line)?;
+        if rec.get("kind").and_then(Value::as_str) != Some("request") {
+            continue;
+        }
+        total += 1;
+        let n = rec.get("n").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let ok = if let (Some(raw), Some(sha)) =
+            (rec.get("raw"), rec.get("sha").and_then(Value::as_str))
+        {
+            serde_json::to_vec(raw)
+                .ok()
+                .map(|b| fs_util::sha256_hex(&b) == sha)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if ok { exact += 1 } else { bad.push(n) }
+    }
+    Ok(VerifyResult { total, exact, bad })
+}
+
+pub fn latest_trace(cwd: &Path) -> Option<PathBuf> {
+    let sessions = fs_util::freehand_home().join("sessions");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    if let Ok(rd) = fs::read_dir(&sessions) {
+        for e in rd.flatten() {
+            let root = e.path();
+            let cfg = fs::read_to_string(root.join("config.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+            let same = cfg
+                .and_then(|c| c.get("workdir").and_then(Value::as_str).map(str::to_string))
+                .is_some_and(|w| {
+                    fs_util::canonicalize(Path::new(&w)) == fs_util::canonicalize(cwd)
+                });
             if same {
-                let trace=fs_util::freehand_home().join("trace").join(e.file_name());
-                if trace.join("requests.jsonl").exists(){
-                    let t=fs::metadata(trace.join("requests.jsonl")).and_then(|m|m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    if best.as_ref().is_none_or(|(bt,_)|t>*bt){best=Some((t,trace));}
+                let trace = fs_util::freehand_home().join("trace").join(e.file_name());
+                if trace.join("requests.jsonl").exists() {
+                    let t = fs::metadata(trace.join("requests.jsonl"))
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    if best.as_ref().is_none_or(|(bt, _)| t > *bt) {
+                        best = Some((t, trace));
+                    }
                 }
             }
         }
     }
-    best.map(|p|p.1)
+    best.map(|p| p.1)
 }

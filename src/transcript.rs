@@ -1,5 +1,5 @@
-use anyhow::{bail, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 use crate::fs_util;
@@ -48,15 +48,27 @@ impl Transcript {
         self.saved_len = self.items.len();
         self.saved_bytes = raw.len();
         if good && !self.edited_pending {
-            fs_util::atomic_write_bytes(&self.state_dir.join("transcript.last_good.json"), &raw, None)?;
+            fs_util::atomic_write_bytes(
+                &self.state_dir.join("transcript.last_good.json"),
+                &raw,
+                None,
+            )?;
         }
         Ok(raw)
     }
 
     pub fn parse_items(raw: &[u8]) -> Result<Vec<Value>> {
         let value: Value = serde_json::from_slice(raw)?;
-        let items = if value.is_array() { value.as_array().unwrap().clone() } else if let Some(v) = value.get("items").and_then(Value::as_array) { v.clone() } else { bail!("expected an object with an items array, or a bare array") };
-        if !items.iter().all(Value::is_object) { bail!("expected an object with an items array, or a bare array of objects"); }
+        let items = if value.is_array() {
+            value.as_array().unwrap().clone()
+        } else if let Some(v) = value.get("items").and_then(Value::as_array) {
+            v.clone()
+        } else {
+            bail!("expected an object with an items array, or a bare array")
+        };
+        if !items.iter().all(Value::is_object) {
+            bail!("expected an object with an items array, or a bare array of objects");
+        }
         Ok(items)
     }
 
@@ -75,14 +87,14 @@ impl Transcript {
             }
             Err(_) => {
                 let good = self.state_dir.join("transcript.last_good.json");
-                if let Ok(good_raw) = std::fs::read(&good) {
-                    if let Ok(items) = Self::parse_items(&good_raw) {
-                        self.items = items;
-                        self.sha = String::new();
-                        self.saved_len = self.items.len();
-                        let _ = self.save(false);
-                        return Ok(true);
-                    }
+                if let Ok(good_raw) = std::fs::read(&good)
+                    && let Ok(items) = Self::parse_items(&good_raw)
+                {
+                    self.items = items;
+                    self.sha = String::new();
+                    self.saved_len = self.items.len();
+                    let _ = self.save(false);
+                    return Ok(true);
                 }
                 self.items = Vec::new();
                 self.sha = String::new();
@@ -101,12 +113,21 @@ impl Transcript {
             Err(e) => return Err(e.into()),
         };
         let sha = fs_util::sha256_hex(&raw);
-        if sha == self.sha { return Ok(None); }
+        if sha == self.sha {
+            return Ok(None);
+        }
         let before = self.saved_len;
         let tail = self.items.get(self.saved_len..).unwrap_or(&[]).to_vec();
         match Self::parse_items(&raw) {
             Ok(items) => {
-                let report = EditReport { before, after: items.len(), tail: tail.len(), bytes_before: self.saved_bytes, bytes_after: raw.len(), error: None };
+                let report = EditReport {
+                    before,
+                    after: items.len(),
+                    tail: tail.len(),
+                    bytes_before: self.saved_bytes,
+                    bytes_after: raw.len(),
+                    error: None,
+                };
                 self.items = items;
                 self.items.extend(tail);
                 self.sha = sha;
@@ -116,10 +137,20 @@ impl Transcript {
             Err(e) => {
                 // Immediately restore valid JSON so an interruption cannot leave corrupt bytes behind. The hash is
                 // deliberately not advanced to the corrupt bytes.
-                let report = EditReport { before, after: before, tail: tail.len(), bytes_before: self.saved_bytes, bytes_after: raw.len(), error: Some(e.to_string()) };
-                let valid = serde_json::to_vec_pretty(&Self::serialize(&self.items)).unwrap_or_else(|_| b"{\"items\":[]}".to_vec());
+                let report = EditReport {
+                    before,
+                    after: before,
+                    tail: tail.len(),
+                    bytes_before: self.saved_bytes,
+                    bytes_after: raw.len(),
+                    error: Some(e.to_string()),
+                };
+                let valid = serde_json::to_vec_pretty(&Self::serialize(&self.items))
+                    .unwrap_or_else(|_| b"{\"items\":[]}".to_vec());
                 let _ = fs_util::atomic_write_bytes(&self.path, &valid, None);
-                if let Ok(saved) = fs_util::atomic_write_json(&self.path, &Self::serialize(&self.items)) {
+                if let Ok(saved) =
+                    fs_util::atomic_write_json(&self.path, &Self::serialize(&self.items))
+                {
                     self.sha = fs_util::sha256_hex(&saved);
                     self.saved_len = self.items.len().saturating_sub(tail.len());
                     self.saved_bytes = saved.len();
@@ -136,7 +167,11 @@ impl Transcript {
 
     pub fn rollback_preserving_tail(&mut self, current_tail_start: usize) -> Option<usize> {
         let good = self.last_good_items()?;
-        let tail = self.items.get(current_tail_start.min(self.items.len())..).unwrap_or(&[]).to_vec();
+        let tail = self
+            .items
+            .get(current_tail_start.min(self.items.len())..)
+            .unwrap_or(&[])
+            .to_vec();
         let tail_len = tail.len();
         self.items = good;
         self.items.extend(tail);

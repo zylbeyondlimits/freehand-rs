@@ -11,7 +11,12 @@ pub const INTERACTIVE_NOTE: &str = "\nThis is an interactive session with a pers
 
 pub const PROGRESS_PROMPT: &str = "\nWhile you work, send brief visible progress updates as normal text between tool calls when something meaningful changes. Do not repeat yourself or narrate every command.\n";
 
-pub fn render_prompt(raw: &str, transcript_path: &std::path::Path, image_part: &str, progress_updates: bool) -> String {
+pub fn render_prompt(
+    raw: &str,
+    transcript_path: &std::path::Path,
+    image_part: &str,
+    progress_updates: bool,
+) -> String {
     let mut out = raw
         .replace("{transcript_path}", &transcript_path.to_string_lossy())
         .replace("{image_part}", image_part);

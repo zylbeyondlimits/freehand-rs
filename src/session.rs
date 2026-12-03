@@ -1,164 +1,265 @@
-use crate::{config, fs_util::{self, FileLock}, prompt};
-use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use crate::{
+    config,
+    fs_util::{self, FileLock},
+    prompt,
+};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-pub fn sessions_root() -> PathBuf { fs_util::freehand_home().join("sessions") }
+pub fn sessions_root() -> PathBuf {
+    fs_util::freehand_home().join("sessions")
+}
 
-pub fn new_id() -> String { Uuid::new_v4().to_string() }
+pub fn new_id() -> String {
+    Uuid::new_v4().to_string()
+}
 
-pub fn session_root(id: &str) -> PathBuf { sessions_root().join(id) }
+pub fn session_root(id: &str) -> PathBuf {
+    sessions_root().join(id)
+}
 
-pub fn shell_name() -> String { crate::bash::modern_bash() }
+pub fn shell_name() -> String {
+    crate::bash::modern_bash()
+}
 
 pub fn first_user_text(text: &str) -> String {
-    let after=text.split("</context>").nth(1).unwrap_or(text).trim();
-    if after.chars().count()<=80 { return after.to_string(); }
+    let after = text.split("</context>").nth(1).unwrap_or(text).trim();
+    if after.chars().count() <= 80 {
+        return after.to_string();
+    }
     let cut = 80;
     let mut s = after.chars().take(cut).collect::<String>();
-    if let Some(pos)=s.rfind(char::is_whitespace){s.truncate(pos)}
-    s.push('…');s
+    if let Some(pos) = s.rfind(char::is_whitespace) {
+        s.truncate(pos)
+    }
+    s.push('…');
+    s
 }
 
-pub fn context_block(cwd:&Path,trusted:bool)->String{
-    let os=std::env::consts::OS;
-    let date=chrono::Local::now().format("%Y-%m-%d");
-    let git=std::process::Command::new("git").args(["rev-parse","--show-toplevel"]).current_dir(cwd).output().ok().filter(|o|o.status.success()).map(|o|String::from_utf8_lossy(&o.stdout).trim().to_string());
-    let mut parts=vec![format!("<environment>\ncwd: {}\nos: {}\nshell: {}\ndate: {}",cwd.display(),os,shell_name(),date)];
-    if let Some(g)=git{parts.push(format!("git repo: {g}"))}
+pub fn context_block(cwd: &Path, trusted: bool) -> String {
+    let os = std::env::consts::OS;
+    let date = chrono::Local::now().format("%Y-%m-%d");
+    let git = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(cwd)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let mut parts = vec![format!(
+        "<environment>\ncwd: {}\nos: {}\nshell: {}\ndate: {}",
+        cwd.display(),
+        os,
+        shell_name(),
+        date
+    )];
+    if let Some(g) = git {
+        parts.push(format!("git repo: {g}"))
+    }
     parts.push("</environment>".into());
     if trusted {
-        for name in ["AGENTS.md","CLAUDE.md"] {
-            let p=cwd.join(name);
-            if let Ok(s)=fs::read_to_string(&p) { parts.push(format!("<{name}>\n{s}\n</{name}>")); }
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            let p = cwd.join(name);
+            if let Ok(s) = fs::read_to_string(&p) {
+                parts.push(format!("<{name}>\n{s}\n</{name}>"));
+            }
         }
     }
-    let skills=crate::commands::skills_list(cwd);
-    if !skills.is_empty(){
-        let body=skills.iter().map(|(n,d,p)|format!("- {n}: {d} ({})",p.display())).collect::<Vec<_>>().join("\n");
+    let skills = crate::commands::skills_list(cwd);
+    if !skills.is_empty() {
+        let body = skills
+            .iter()
+            .map(|(n, d, p)| format!("- {n}: {d} ({})", p.display()))
+            .collect::<Vec<_>>()
+            .join("\n");
         parts.push(format!("<skills>\n{body}\n</skills>"));
     }
-    let settings=crate::config::load_settings();
-    if settings.get("mcp_servers").and_then(Value::as_object).is_some_and(|m|!m.is_empty()){
+    let settings = crate::config::load_settings();
+    if settings
+        .get("mcp_servers")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty())
+    {
         parts.push("<mcp_servers>\nMCP servers the person has set up, reached from bash: `freehand mcp tools <server>` lists a server's tools, `freehand mcp tools <server> <tool>` shows one with its input schema, and `freehand mcp call <server> <tool> '<JSON arguments>'` calls it.\n</mcp_servers>".into());
     }
-    format!("<context>\n{}\n</context>\n\n",parts.join("\n"))
+    format!("<context>\n{}\n</context>\n\n", parts.join("\n"))
 }
 
-pub fn create(cwd:&Path,task:&str,interactive:bool,overrides:&Value)->Result<PathBuf>{
+pub fn create(cwd: &Path, task: &str, interactive: bool, overrides: &Value) -> Result<PathBuf> {
     fs_util::ensure_private_dir(&fs_util::freehand_home())?;
     fs::create_dir_all(sessions_root())?;
-    let id=new_id();
-    let root=session_root(&id);
+    let id = new_id();
+    let root = session_root(&id);
     fs::create_dir_all(root.join("log/outputs"))?;
     fs::create_dir_all(root.join(".state"))?;
-    fs_util::atomic_write_text(&root.join("prompt.md"),prompt::RUNTIME_PROMPT)?;
-    let mut cfg=config::new_config(cwd,interactive,overrides);
-    if cfg.get("workdir").and_then(Value::as_str).is_none(){cfg["workdir"]=json!(cwd.to_string_lossy())}
-    fs_util::atomic_write_json(&root.join("config.json"),&cfg)?;
-    let task_text=format!("{}{}",context_block(cwd,true),task);
-    fs_util::atomic_write_text(&root.join("task.md"),&task_text)?;
-    let provider=crate::providers::get(cfg.get("provider").and_then(Value::as_str));
-    let first=provider.user(&[json!({"type":"input_text","text":task_text})]);
-    fs_util::atomic_write_json(&root.join("transcript.json"),&json!({"items":[first]}))?;
-    fs_util::atomic_write_json(&root.join("messages.json"),&json!([]))?;
-    fs_util::atomic_write_text(&root.join("log/journal.jsonl"),"")?;
-    let info=json!({"id":id,"cwd":fs_util::canonicalize(cwd).to_string_lossy(),"project":cwd.file_name().and_then(|n|n.to_str()).unwrap_or(""),"created":chrono::Utc::now().to_rfc3339(),"interactive":interactive,"title":first_user_text(task),"preview":first_user_text(task)});
-    fs_util::atomic_write_json(&root.join("session.json"),&info)?;
-    fs_util::atomic_write_json(&root.join(".state/meta.json"),&json!({"model_calls":0,"tool_calls":0,"input_tokens":0,"cached_tokens":0,"cache_write_tokens":0,"output_tokens":0,"cost_usd":0}))?;
+    fs_util::atomic_write_text(&root.join("prompt.md"), prompt::RUNTIME_PROMPT)?;
+    let mut cfg = config::new_config(cwd, interactive, overrides);
+    if cfg.get("workdir").and_then(Value::as_str).is_none() {
+        cfg["workdir"] = json!(cwd.to_string_lossy())
+    }
+    fs_util::atomic_write_json(&root.join("config.json"), &cfg)?;
+    let task_text = format!("{}{}", context_block(cwd, true), task);
+    fs_util::atomic_write_text(&root.join("task.md"), &task_text)?;
+    let provider = crate::providers::get(cfg.get("provider").and_then(Value::as_str));
+    let first = provider.user(&[json!({"type":"input_text","text":task_text})]);
+    fs_util::atomic_write_json(&root.join("transcript.json"), &json!({"items":[first]}))?;
+    fs_util::atomic_write_json(&root.join("messages.json"), &json!([]))?;
+    fs_util::atomic_write_text(&root.join("log/journal.jsonl"), "")?;
+    let info = json!({"id":id,"cwd":fs_util::canonicalize(cwd).to_string_lossy(),"project":cwd.file_name().and_then(|n|n.to_str()).unwrap_or(""),"created":chrono::Utc::now().to_rfc3339(),"interactive":interactive,"title":first_user_text(task),"preview":first_user_text(task)});
+    fs_util::atomic_write_json(&root.join("session.json"), &info)?;
+    fs_util::atomic_write_json(
+        &root.join(".state/meta.json"),
+        &json!({"model_calls":0,"tool_calls":0,"input_tokens":0,"cached_tokens":0,"cache_write_tokens":0,"output_tokens":0,"cost_usd":0}),
+    )?;
     Ok(root)
 }
 
-pub fn load_config(root:&Path)->Result<Value>{
-    let v=fs_util::read_json(&root.join("config.json"))?.context("missing config.json")?;
+pub fn load_config(root: &Path) -> Result<Value> {
+    let v = fs_util::read_json(&root.join("config.json"))?.context("missing config.json")?;
     Ok(config::merge_defaults(&v))
 }
 
-pub fn lock(root:&Path)->Result<FileLock>{
-    FileLock::try_lock(&root.join(".state/session.lock"))?.ok_or_else(||anyhow::anyhow!("session is already running"))
+pub fn lock(root: &Path) -> Result<FileLock> {
+    FileLock::try_lock(&root.join(".state/session.lock"))?
+        .ok_or_else(|| anyhow::anyhow!("session is already running"))
 }
 
-pub fn update_meta(root:&Path,agent:&crate::agent::Agent)->Result<()>{
-    fs_util::atomic_write_json(&root.join(".state/meta.json"),&agent.usage_json())?;
-    if let Ok(Some(mut info))=fs_util::read_json(&root.join("session.json")) {
-        info["usage"]=agent.usage_json();
-        info["updated"]=json!(chrono::Utc::now().to_rfc3339());
-        fs_util::atomic_write_json(&root.join("session.json"),&info)?;
+pub fn update_meta(root: &Path, agent: &crate::agent::Agent) -> Result<()> {
+    fs_util::atomic_write_json(&root.join(".state/meta.json"), &agent.usage_json())?;
+    if let Ok(Some(mut info)) = fs_util::read_json(&root.join("session.json")) {
+        info["usage"] = agent.usage_json();
+        info["updated"] = json!(chrono::Utc::now().to_rfc3339());
+        fs_util::atomic_write_json(&root.join("session.json"), &info)?;
     }
     Ok(())
 }
 
-pub fn find(query:Option<&str>,cwd:&Path)->Result<PathBuf>{
-    let root=sessions_root();
-    if let Some(q)=query{
-        let direct=root.join(q);
-        if direct.is_dir(){return Ok(direct)}
-        let mut matches=Vec::new();
-        if let Ok(rd)=fs::read_dir(&root){
-            for e in rd.flatten(){if e.file_name().to_string_lossy().starts_with(q){matches.push(e.path())}}
+pub fn find(query: Option<&str>, cwd: &Path) -> Result<PathBuf> {
+    let root = sessions_root();
+    if let Some(q) = query {
+        let direct = root.join(q);
+        if direct.is_dir() {
+            return Ok(direct);
         }
-        if matches.len()==1{return Ok(matches.remove(0))}
-        if matches.len()>1{bail!("session id is ambiguous")}
+        let mut matches = Vec::new();
+        if let Ok(rd) = fs::read_dir(&root) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with(q) {
+                    matches.push(e.path())
+                }
+            }
+        }
+        if matches.len() == 1 {
+            return Ok(matches.remove(0));
+        }
+        if matches.len() > 1 {
+            bail!("session id is ambiguous")
+        }
         bail!("session not found")
     }
-    let mut best:Option<(String,PathBuf)>=None;
-    if let Ok(rd)=fs::read_dir(&root){
-        for e in rd.flatten(){
-            let p=e.path();
-            let cfg=load_config(&p).ok();
-            let same=cfg.as_ref().and_then(|c|c.get("workdir")).and_then(Value::as_str).is_some_and(|w|fs_util::canonicalize(Path::new(w))==fs_util::canonicalize(cwd));
+    let mut best: Option<(String, PathBuf)> = None;
+    if let Ok(rd) = fs::read_dir(&root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let cfg = load_config(&p).ok();
+            let same = cfg
+                .as_ref()
+                .and_then(|c| c.get("workdir"))
+                .and_then(Value::as_str)
+                .is_some_and(|w| fs_util::canonicalize(Path::new(w)) == fs_util::canonicalize(cwd));
             if same {
-                let created=fs::read_to_string(p.join("session.json")).ok().and_then(|t|serde_json::from_str::<Value>(&t).ok()).and_then(|v|v.get("created").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
-                if best.as_ref().is_none_or(|(b,_)|created>*b){best=Some((created,p))}
+                let created = fs::read_to_string(p.join("session.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .and_then(|v| v.get("created").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_default();
+                if best.as_ref().is_none_or(|(b, _)| created > *b) {
+                    best = Some((created, p))
+                }
             }
         }
     }
-    best.map(|x|x.1).context("no session for this directory")
+    best.map(|x| x.1).context("no session for this directory")
 }
 
-pub fn fork(root:&Path)->Result<PathBuf>{
-    let id=new_id();let dest=session_root(&id);fs::create_dir_all(&dest)?;
-    for entry in fs::read_dir(root)?{
-        let e=entry?;let name=e.file_name();if name=="session.json"||name==".state"{continue}
-        let src=e.path();let dst=dest.join(&name);
-        if src.is_dir(){copy_dir(&src,&dst)?}else{fs::copy(&src,&dst)?;}
+pub fn fork(root: &Path) -> Result<PathBuf> {
+    let id = new_id();
+    let dest = session_root(&id);
+    fs::create_dir_all(&dest)?;
+    for entry in fs::read_dir(root)? {
+        let e = entry?;
+        let name = e.file_name();
+        if name == "session.json" || name == ".state" {
+            continue;
+        }
+        let src = e.path();
+        let dst = dest.join(&name);
+        if src.is_dir() {
+            copy_dir(&src, &dst)?
+        } else {
+            fs::copy(&src, &dst)?;
+        }
     }
-    if let Ok(Some(mut info))=fs_util::read_json(&root.join("session.json")){
-        info["id"]=json!(id);info["forked_from"]=json!(root.file_name().and_then(|n|n.to_str()).unwrap_or(""));
-        fs_util::atomic_write_json(&dest.join("session.json"),&info)?;
+    if let Ok(Some(mut info)) = fs_util::read_json(&root.join("session.json")) {
+        info["id"] = json!(id);
+        info["forked_from"] = json!(root.file_name().and_then(|n| n.to_str()).unwrap_or(""));
+        fs_util::atomic_write_json(&dest.join("session.json"), &info)?;
     }
     fs::create_dir_all(dest.join(".state"))?;
     Ok(dest)
 }
 
-fn copy_dir(src:&Path,dst:&Path)->Result<()>{
+fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
-    for e in fs::read_dir(src)?{
-        let e=e?;let s=e.path();let d=dst.join(e.file_name());
-        if s.is_dir(){copy_dir(&s,&d)?}else{fs::copy(&s,&d)?;}
+    for e in fs::read_dir(src)? {
+        let e = e?;
+        let s = e.path();
+        let d = dst.join(e.file_name());
+        if s.is_dir() {
+            copy_dir(&s, &d)?
+        } else {
+            fs::copy(&s, &d)?;
+        }
     }
     Ok(())
 }
 
-pub fn trash(root:&Path)->Result<PathBuf>{
-    if FileLock::try_lock(&root.join(".state/session.lock"))?.is_none(){bail!("session is running and cannot be removed")}
-    let trash=fs_util::freehand_home().join("trash");fs::create_dir_all(&trash)?;
-    let dest=trash.join(format!("{}-{}",root.file_name().and_then(|n|n.to_str()).unwrap_or("session"),chrono::Utc::now().timestamp()));
-    fs::rename(root,&dest)?;
+pub fn trash(root: &Path) -> Result<PathBuf> {
+    if FileLock::try_lock(&root.join(".state/session.lock"))?.is_none() {
+        bail!("session is running and cannot be removed")
+    }
+    let trash = fs_util::freehand_home().join("trash");
+    fs::create_dir_all(&trash)?;
+    let dest = trash.join(format!(
+        "{}-{}",
+        root.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("session"),
+        chrono::Utc::now().timestamp()
+    ));
+    fs::rename(root, &dest)?;
     Ok(dest)
 }
 
-pub fn list_fast()->Vec<Value>{
-    let mut out=Vec::new();
-    if let Ok(rd)=fs::read_dir(sessions_root()){
-        for e in rd.flatten(){
-            if let Ok(Some(mut v))=fs_util::read_json(&e.path().join("session.json")){
-                v["path"]=json!(e.path().to_string_lossy());
+pub fn list_fast() -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(sessions_root()) {
+        for e in rd.flatten() {
+            if let Ok(Some(mut v)) = fs_util::read_json(&e.path().join("session.json")) {
+                v["path"] = json!(e.path().to_string_lossy());
                 out.push(v)
             }
         }
     }
-    out.sort_by_key(|v|v.get("created").and_then(Value::as_str).unwrap_or("").to_string());out.reverse();out
+    out.sort_by_key(|v| {
+        v.get("created")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    });
+    out.reverse();
+    out
 }

@@ -1,8 +1,8 @@
 use super::sse::{self, SseDecoder};
-use super::{deployment, plain, Provider, ProviderError, ProviderRequest, RESPONSES};
+use super::{Provider, ProviderError, ProviderRequest, RESPONSES, deployment, plain};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::OnceLock;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -14,20 +14,46 @@ fn client() -> &'static reqwest::Client {
 }
 
 fn reasoning_capable(model: &str) -> bool {
-    let slug = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
-    slug.starts_with("gpt-5") || slug.starts_with("gpt-6") || slug.starts_with("gpt-7") || slug.starts_with('o')
-        || slug.contains("reasoner") || slug.contains("thinking")
+    let slug = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    slug.starts_with("gpt-5")
+        || slug.starts_with("gpt-6")
+        || slug.starts_with("gpt-7")
+        || slug.starts_with('o')
+        || slug.contains("reasoner")
+        || slug.contains("thinking")
 }
 
 fn output_text(content: &Value) -> String {
-    content.as_array().map(|arr| arr.iter().filter_map(|p| {
-        if p.get("type").and_then(Value::as_str) == Some("output_text") { p.get("text").and_then(Value::as_str).map(str::to_string) } else { None }
-    }).collect()).unwrap_or_default()
+    content
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    if p.get("type").and_then(Value::as_str) == Some("output_text") {
+                        p.get("text").and_then(Value::as_str).map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl ResponsesProvider {
     pub fn sendable(items: &[Value]) -> Vec<Value> {
-        items.iter().filter(|it| !(it.get("type").and_then(Value::as_str) == Some("reasoning") && it.get("encrypted_content").is_none())).cloned().collect()
+        items
+            .iter()
+            .filter(|it| {
+                !(it.get("type").and_then(Value::as_str) == Some("reasoning")
+                    && it.get("encrypted_content").is_none())
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn body(req: &ProviderRequest) -> Value {
@@ -35,8 +61,12 @@ impl ResponsesProvider {
         let mut items = Vec::new();
         for it in Self::sendable(&req.items) {
             let mut it = it;
-            if matches!(it.get("type").and_then(Value::as_str), Some("message" | "reasoning" | "function_call")) {
-                if let Some(obj) = it.as_object_mut() { obj.remove("id"); }
+            if matches!(
+                it.get("type").and_then(Value::as_str),
+                Some("message" | "reasoning" | "function_call")
+            ) && let Some(obj) = it.as_object_mut()
+            {
+                obj.remove("id");
             }
             items.push(it);
         }
@@ -53,17 +83,29 @@ impl ResponsesProvider {
         });
         if reasoning_capable(model) {
             body["reasoning"] = json!({"effort": cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("medium")});
-            if let Some(summary) = cfg.get("reasoning_summary").and_then(Value::as_str) { body["reasoning"]["summary"] = json!(summary); }
+            if let Some(summary) = cfg.get("reasoning_summary").and_then(Value::as_str) {
+                body["reasoning"]["summary"] = json!(summary);
+            }
             body["include"] = json!(["reasoning.encrypted_content"]);
         }
-        if cfg.get("prompt_cache_key").and_then(Value::as_bool).unwrap_or(true) {
+        if cfg
+            .get("prompt_cache_key")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        {
             body["prompt_cache_key"] = json!(req.session_id);
         }
-        if let Some(max) = cfg.get("max_output_tokens").and_then(Value::as_u64).filter(|_| !plan) {
+        if let Some(max) = cfg
+            .get("max_output_tokens")
+            .and_then(Value::as_u64)
+            .filter(|_| !plan)
+        {
             body["max_output_tokens"] = json!(max);
         }
         if let Some(extra) = cfg.get("request_extra").and_then(Value::as_object) {
-            for (k,v) in extra { body[k] = v.clone(); }
+            for (k, v) in extra {
+                body[k] = v.clone();
+            }
         }
         body
     }
@@ -72,94 +114,225 @@ impl ResponsesProvider {
         let cfg = &req.cfg;
         let auto_setting = json!("auto");
         let setting = cfg.get("mid_turn_steering").unwrap_or(&auto_setting);
-        if setting.as_bool() == Some(false) || setting.as_str() == Some("off") || !req.steerable_interface { return false; }
-        if setting.as_bool() == Some(true) || setting.as_str() == Some("on") { return true; }
-        let host = url::Url::parse(cfg.get("api_base").and_then(Value::as_str).unwrap_or("")).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default();
-        let slug = cfg.get("model").and_then(Value::as_str).unwrap_or("").rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        if setting.as_bool() == Some(false)
+            || setting.as_str() == Some("off")
+            || !req.steerable_interface
+        {
+            return false;
+        }
+        if setting.as_bool() == Some(true) || setting.as_str() == Some("on") {
+            return true;
+        }
+        let host = url::Url::parse(cfg.get("api_base").and_then(Value::as_str).unwrap_or(""))
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
+        let slug = cfg
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         host == "api.openai.com" && slug.starts_with("gpt-6")
     }
 
-    async fn send_http(req: ProviderRequest, url: &str, body: Value, headers: reqwest::header::HeaderMap) -> Result<Value, ProviderError> {
+    async fn send_http(
+        req: ProviderRequest,
+        url: &str,
+        body: Value,
+        headers: reqwest::header::HeaderMap,
+    ) -> Result<Value, ProviderError> {
         req.record_request(&body, "input", None);
-        let response = client().post(url).headers(headers).json(&body).send().await.map_err(|e| {
-            if req.cancel.is_cancelled() { ProviderError::Cancelled } else { ProviderError::Network(e.to_string()) }
-        })?;
+        let response = client()
+            .post(url)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                if req.cancel.is_cancelled() {
+                    ProviderError::Cancelled
+                } else {
+                    ProviderError::Network(e.to_string())
+                }
+            })?;
         let status = response.status();
         if !status.is_success() {
             let retry_after = super::retry_after(response.headers());
             let body = response.text().await.unwrap_or_default();
-            return Err(ProviderError::Http { status: status.as_u16(), body, retry_after });
+            return Err(ProviderError::Http {
+                status: status.as_u16(),
+                body,
+                retry_after,
+            });
         }
-        let ctype = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let ctype = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let wants_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-        if sse::is_event_stream(ctype.as_deref()) || (wants_stream && !ctype.as_deref().unwrap_or("").contains("json")) {
+        if sse::is_event_stream(ctype.as_deref())
+            || (wants_stream && !ctype.as_deref().unwrap_or("").contains("json"))
+        {
             let mut items: Vec<(usize, Value)> = Vec::new();
             let mut dec = SseDecoder::new();
             let mut stream = response.bytes_stream();
             let mut final_response: Option<Value> = None;
             while let Some(chunk) = stream.next().await {
-                if req.cancel.is_cancelled() { return Err(ProviderError::Cancelled); }
+                if req.cancel.is_cancelled() {
+                    return Err(ProviderError::Cancelled);
+                }
                 let chunk = chunk.map_err(|e| ProviderError::Network(e.to_string()))?;
                 for ev in dec.push(&chunk) {
-                    if ev.data.trim() == "[DONE]" { break; }
-                    let Some(d) = sse::json_event_data(&ev) else { continue; };
-                    let kind = d.get("type").and_then(Value::as_str).or(ev.event.as_deref()).unwrap_or("").to_string();
+                    if ev.data.trim() == "[DONE]" {
+                        break;
+                    }
+                    let Some(d) = sse::json_event_data(&ev) else {
+                        continue;
+                    };
+                    let kind = d
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .or(ev.event.as_deref())
+                        .unwrap_or("")
+                        .to_string();
                     req.emit(&kind, d.clone());
                     match kind.as_str() {
-                        "response.output_item.done" => if let Some(item) = d.get("item").cloned() {
-                            items.push((d.get("output_index").and_then(Value::as_u64).unwrap_or(items.len() as u64) as usize, item));
-                        },
+                        "response.output_item.done" => {
+                            if let Some(item) = d.get("item").cloned() {
+                                items.push((
+                                    d.get("output_index")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(items.len() as u64)
+                                        as usize,
+                                    item,
+                                ));
+                            }
+                        }
                         "response.completed" | "response.incomplete" => {
-                            final_response = Some(d.get("response").cloned().unwrap_or_else(|| json!({})));
+                            final_response =
+                                Some(d.get("response").cloned().unwrap_or_else(|| json!({})));
                             break;
                         }
                         "response.failed" => {
-                            let err = d.get("response").and_then(|r| r.get("error")).cloned().unwrap_or_else(|| json!({}));
-                            return Err(ProviderError::StreamFailure { code: err.get("code").and_then(Value::as_str).map(str::to_string), body: json!({"error": err}).to_string(), retry_after: None });
+                            let err = d
+                                .get("response")
+                                .and_then(|r| r.get("error"))
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            return Err(ProviderError::StreamFailure {
+                                code: err.get("code").and_then(Value::as_str).map(str::to_string),
+                                body: json!({"error": err}).to_string(),
+                                retry_after: None,
+                            });
                         }
-                        "error" => return Err(ProviderError::StreamFailure { code: d.get("code").or_else(|| d.get("error").and_then(|e| e.get("code"))).and_then(Value::as_str).map(str::to_string), body: ev.data.clone(), retry_after: None }),
+                        "error" => {
+                            return Err(ProviderError::StreamFailure {
+                                code: d
+                                    .get("code")
+                                    .or_else(|| d.get("error").and_then(|e| e.get("code")))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                                body: ev.data.clone(),
+                                retry_after: None,
+                            });
+                        }
                         _ => {}
                     }
                 }
-                if final_response.is_some() { break; }
+                if final_response.is_some() {
+                    break;
+                }
             }
             if final_response.is_none() {
                 for ev in dec.finish() {
                     if let Some(d) = sse::json_event_data(&ev) {
                         let kind = d.get("type").and_then(Value::as_str).unwrap_or("");
-                        if matches!(kind, "response.completed" | "response.incomplete") { final_response = Some(d.get("response").cloned().unwrap_or_else(|| json!({}))); }
+                        if matches!(kind, "response.completed" | "response.incomplete") {
+                            final_response =
+                                Some(d.get("response").cloned().unwrap_or_else(|| json!({})));
+                        }
                     }
                 }
             }
-            let Some(mut final_response) = final_response else { return Err(ProviderError::StreamInterrupted("the stream ended before response.completed".into())); };
+            let Some(mut final_response) = final_response else {
+                return Err(ProviderError::StreamInterrupted(
+                    "the stream ended before response.completed".into(),
+                ));
+            };
             if !items.is_empty() {
                 items.sort_by_key(|p| p.0);
-                final_response["output"] = json!(items.into_iter().map(|p| p.1).collect::<Vec<_>>());
+                final_response["output"] =
+                    json!(items.into_iter().map(|p| p.1).collect::<Vec<_>>());
             }
             return Ok(final_response);
         }
-        let text = response.text().await.map_err(|e| ProviderError::Network(e.to_string()))?;
-        let out: Value = serde_json::from_str(&text).map_err(|e| ProviderError::StreamInterrupted(format!("the API returned a response that could not be parsed ({e})")))?;
+        let text = response
+            .text()
+            .await
+            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        let out: Value = serde_json::from_str(&text).map_err(|e| {
+            ProviderError::StreamInterrupted(format!(
+                "the API returned a response that could not be parsed ({e})"
+            ))
+        })?;
         if out.get("error").is_some() {
-            let err = out.get("error").cloned().unwrap_or_else(|| json!({"message":"error"}));
-            return Err(ProviderError::StreamFailure { code: err.get("code").or_else(|| err.get("type")).and_then(Value::as_str).map(str::to_string), body: json!({"error": err}).to_string(), retry_after: None });
+            let err = out
+                .get("error")
+                .cloned()
+                .unwrap_or_else(|| json!({"message":"error"}));
+            return Err(ProviderError::StreamFailure {
+                code: err
+                    .get("code")
+                    .or_else(|| err.get("type"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                body: json!({"error": err}).to_string(),
+                retry_after: None,
+            });
         }
-        if !matches!(out.get("status").and_then(Value::as_str), Some("completed" | "incomplete")) || !out.get("output").is_some_and(Value::is_array) {
-            return Err(ProviderError::StreamInterrupted(format!("the API returned an unfinished response: {}", &text.chars().take(500).collect::<String>())));
+        if !matches!(
+            out.get("status").and_then(Value::as_str),
+            Some("completed" | "incomplete")
+        ) || !out.get("output").is_some_and(Value::is_array)
+        {
+            return Err(ProviderError::StreamInterrupted(format!(
+                "the API returned an unfinished response: {}",
+                text.chars().take(500).collect::<String>()
+            )));
         }
         Ok(out)
     }
 
-    async fn send_ws(req: ProviderRequest, url: &str, body: Value, headers: reqwest::header::HeaderMap) -> Result<Value, ProviderError> {
-        let mut ws_url = if url.starts_with("https:") { format!("wss:{}", &url[6..]) } else { format!("ws:{}", &url[5..]) };
+    async fn send_ws(
+        req: ProviderRequest,
+        url: &str,
+        body: Value,
+        headers: reqwest::header::HeaderMap,
+    ) -> Result<Value, ProviderError> {
+        let mut ws_url = if let Some(rest) = url.strip_prefix("https:") {
+            format!("wss:{rest}")
+        } else {
+            format!("ws:{}", &url[5..])
+        };
         if let Ok(mut u) = url::Url::parse(&ws_url) {
             u.set_username("").ok();
             u.set_password(None).ok();
             ws_url = u.to_string();
         }
-        let mut request = tokio_tungstenite::tungstenite::http::Request::builder().uri(&ws_url).body(()).map_err(|e| ProviderError::Other(e.to_string()))?;
-        for (k, v) in headers.iter() { request.headers_mut().insert(k, v.clone()); }
-        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.map_err(|e| ProviderError::Network(format!("WebSocket connection failed ({e})")))?;
+        let mut request = tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(&ws_url)
+            .body(())
+            .map_err(|e| ProviderError::Other(e.to_string()))?;
+        for (k, v) in headers.iter() {
+            request.headers_mut().insert(k, v.clone());
+        }
+        let (mut socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|e| ProviderError::Network(format!("WebSocket connection failed ({e})")))?;
         let mut request_body = body.clone();
         if let Some(obj) = request_body.as_object_mut() {
             obj.remove("stream");
@@ -167,7 +340,10 @@ impl ResponsesProvider {
             obj.insert("type".into(), json!("response.create"));
         }
         req.record_request(&body, "input", None);
-        socket.send(Message::Text(request_body.to_string().into())).await.map_err(|e| ProviderError::Network(e.to_string()))?;
+        socket
+            .send(Message::Text(request_body.to_string()))
+            .await
+            .map_err(|e| ProviderError::Network(e.to_string()))?;
         let mut output: Vec<Value> = Vec::new();
         let mut chain_usage: Vec<Value> = Vec::new();
         let mut consumed: Vec<String> = Vec::new();
@@ -183,15 +359,26 @@ impl ResponsesProvider {
                 let mut texts = Vec::new();
                 if let Ok(mut q) = inbox.lock() {
                     while let Some((text, images)) = q.pop_front() {
-                        if images.is_empty() { texts.push(text); } else { q.push_front((text, images)); break; }
+                        if images.is_empty() {
+                            texts.push(text);
+                        } else {
+                            q.push_front((text, images));
+                            break;
+                        }
                     }
                 }
                 for text in texts {
                     if let Some(id) = &current_id {
-                        let msg = json!({"type":"response.steer","previous_response_id":id,"input":text});
-                        if socket.send(Message::Text(msg.to_string().into())).await.is_ok() { pending.push(text); }
-                        else if let Ok(mut q) = inbox.lock() { q.push_front((text, vec![])); }
-                    } else if let Ok(mut q) = inbox.lock() { q.push_front((text, vec![])); }
+                        let msg =
+                            json!({"type":"response.steer","previous_response_id":id,"input":text});
+                        if socket.send(Message::Text(msg.to_string())).await.is_ok() {
+                            pending.push(text);
+                        } else if let Ok(mut q) = inbox.lock() {
+                            q.push_front((text, vec![]));
+                        }
+                    } else if let Ok(mut q) = inbox.lock() {
+                        q.push_front((text, vec![]));
+                    }
                 }
             }
             tokio::select! {
@@ -228,7 +415,7 @@ impl ResponsesProvider {
                                 finalr["output"] = json!(items.iter().map(|p| p.1.clone()).collect::<Vec<_>>());
                             }
                             if let Some(arr) = finalr.get("output").and_then(Value::as_array) { output.extend(arr.iter().cloned()); }
-                            if let Some(prev) = last.take() { if let Some(u) = prev.get("usage").cloned() { chain_usage.push(u); } }
+                            if let Some(prev) = last.take() && let Some(u) = prev.get("usage").cloned() { chain_usage.push(u); }
                             streaming = false;
                             let calls = finalr.get("output").and_then(Value::as_array).is_some_and(|a| a.iter().any(|i| i.get("type").and_then(Value::as_str) == Some("function_call")));
                             last = Some(finalr);
@@ -257,30 +444,57 @@ impl ResponsesProvider {
 
 #[async_trait]
 impl Provider for ResponsesProvider {
-    fn name(&self) -> &'static str { RESPONSES }
-    fn api_base(&self) -> &'static str { "https://api.openai.com/v1" }
-    fn api_key_env(&self) -> &'static str { "OPENAI_API_KEY" }
-    fn image_part(&self) -> &'static str { "an input_image part" }
+    fn name(&self) -> &'static str {
+        RESPONSES
+    }
+    fn api_base(&self) -> &'static str {
+        "https://api.openai.com/v1"
+    }
+    fn api_key_env(&self) -> &'static str {
+        "OPENAI_API_KEY"
+    }
+    fn image_part(&self) -> &'static str {
+        "an input_image part"
+    }
 
-    fn user(&self, parts: &[Value]) -> Value { json!({"type":"message","role":"user","content":parts}) }
-    fn note(&self, text: &str) -> Value { json!({"type":"message","role":"developer","content":[{"type":"input_text","text":text}]}) }
-    fn tool_result(&self, call_id: &str, output: &str) -> Value { json!({"type":"function_call_output","call_id":call_id,"output":output}) }
+    fn user(&self, parts: &[Value]) -> Value {
+        json!({"type":"message","role":"user","content":parts})
+    }
+    fn note(&self, text: &str) -> Value {
+        json!({"type":"message","role":"developer","content":[{"type":"input_text","text":text}]})
+    }
+    fn tool_result(&self, call_id: &str, output: &str) -> Value {
+        json!({"type":"function_call_output","call_id":call_id,"output":output})
+    }
 
     fn pair_calls(&self, items: &mut Vec<Value>, text: &str) -> usize {
-        let have: std::collections::HashSet<String> = items.iter().filter(|i| i.get("type").and_then(Value::as_str)==Some("function_call_output")).filter_map(|i| i.get("call_id").and_then(Value::as_str).map(str::to_string)).collect();
+        let have: std::collections::HashSet<String> = items
+            .iter()
+            .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call_output"))
+            .filter_map(|i| i.get("call_id").and_then(Value::as_str).map(str::to_string))
+            .collect();
         let mut out = Vec::new();
         let mut pending: Vec<String> = Vec::new();
         let mut added = 0;
         for it in items.iter().chain([&Value::Null]) {
-            let is_callish = matches!(it.get("type").and_then(Value::as_str), Some("function_call" | "function_call_output"));
+            let is_callish = matches!(
+                it.get("type").and_then(Value::as_str),
+                Some("function_call" | "function_call_output")
+            );
             if !pending.is_empty() && !is_callish {
-                for c in pending.drain(..) { out.push(self.tool_result(&c, text)); added += 1; }
-            }
-            if !it.is_null() { out.push(it.clone()); }
-            if it.get("type").and_then(Value::as_str)==Some("function_call") {
-                if let Some(id) = it.get("call_id").and_then(Value::as_str) {
-                    if !have.contains(id) { pending.push(id.to_string()); }
+                for c in pending.drain(..) {
+                    out.push(self.tool_result(&c, text));
+                    added += 1;
                 }
+            }
+            if !it.is_null() {
+                out.push(it.clone());
+            }
+            if it.get("type").and_then(Value::as_str) == Some("function_call")
+                && let Some(id) = it.get("call_id").and_then(Value::as_str)
+                && !have.contains(id)
+            {
+                pending.push(id.to_string());
             }
         }
         *items = out;
@@ -288,24 +502,42 @@ impl Provider for ResponsesProvider {
     }
 
     fn digest(&self, resp: &Value, keep_reasoning: bool) -> super::Digest {
-        let mut kept = Vec::new(); let mut text = String::new();
-        for it in resp.get("output").and_then(Value::as_array).cloned().unwrap_or_default() {
+        let mut kept = Vec::new();
+        let mut text = String::new();
+        for it in resp
+            .get("output")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
             match it.get("type").and_then(Value::as_str) {
-                Some("reasoning") => if keep_reasoning && it.get("encrypted_content").is_some() {
-                    let mut x = json!({"type":"reasoning"});
-                    for k in ["type","id","summary","encrypted_content","content"] { if let Some(v)=it.get(k) { x[k]=v.clone(); } }
-                    kept.push(x);
-                },
-                Some("message") if it.get("role").and_then(Value::as_str)==Some("user") => kept.push(it),
+                Some("reasoning") => {
+                    if keep_reasoning && it.get("encrypted_content").is_some() {
+                        let mut x = json!({"type":"reasoning"});
+                        for k in ["type", "id", "summary", "encrypted_content", "content"] {
+                            if let Some(v) = it.get(k) {
+                                x[k] = v.clone();
+                            }
+                        }
+                        kept.push(x);
+                    }
+                }
+                Some("message") if it.get("role").and_then(Value::as_str) == Some("user") => {
+                    kept.push(it)
+                }
                 Some("message") => {
                     text += &output_text(it.get("content").unwrap_or(&Value::Null));
                     kept.push(json!({"type":"message","role":it.get("role").and_then(Value::as_str).unwrap_or("assistant"),"id":it.get("id").cloned().unwrap_or(Value::Null),"content":it.get("content").cloned().unwrap_or_else(|| json!([]))}));
-                },
+                }
                 Some("function_call") => {
                     let mut x = json!({});
-                    for k in ["type","id","call_id","name","arguments"] { if let Some(v)=it.get(k) { x[k]=v.clone(); } }
+                    for k in ["type", "id", "call_id", "name", "arguments"] {
+                        if let Some(v) = it.get(k) {
+                            x[k] = v.clone();
+                        }
+                    }
                     kept.push(x);
-                },
+                }
                 _ => kept.push(it),
             }
         }
@@ -314,8 +546,18 @@ impl Provider for ResponsesProvider {
     }
 
     fn open_calls(&self, items: &[Value]) -> Vec<String> {
-        let answered: std::collections::HashSet<_> = items.iter().filter(|i| i.get("type").and_then(Value::as_str)==Some("function_call_output")).filter_map(|i| i.get("call_id").and_then(Value::as_str)).collect();
-        items.iter().filter(|i| i.get("type").and_then(Value::as_str)==Some("function_call")).filter_map(|i| i.get("call_id").and_then(Value::as_str)).filter(|id| !answered.contains(id)).map(str::to_string).collect()
+        let answered: std::collections::HashSet<_> = items
+            .iter()
+            .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call_output"))
+            .filter_map(|i| i.get("call_id").and_then(Value::as_str))
+            .collect();
+        items
+            .iter()
+            .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call"))
+            .filter_map(|i| i.get("call_id").and_then(Value::as_str))
+            .filter(|id| !answered.contains(id))
+            .map(str::to_string)
+            .collect()
     }
 
     fn strip_images(&self, items: &mut [Value]) -> usize {
@@ -323,7 +565,10 @@ impl Provider for ResponsesProvider {
         for it in items {
             if let Some(content) = it.get_mut("content").and_then(Value::as_array_mut) {
                 for p in content.iter_mut() {
-                    if p.get("type").and_then(Value::as_str)==Some("input_image") { *p=json!({"type":"input_text","text":super::IMAGE_REMOVED}); removed+=1; }
+                    if p.get("type").and_then(Value::as_str) == Some("input_image") {
+                        *p = json!({"type":"input_text","text":super::IMAGE_REMOVED});
+                        removed += 1;
+                    }
                 }
             }
         }
@@ -338,25 +583,45 @@ impl Provider for ResponsesProvider {
 
     async fn send(&self, req: ProviderRequest) -> Result<Value, ProviderError> {
         let cfg = req.cfg.clone();
-        let base = cfg.get("api_base").and_then(Value::as_str).unwrap_or(self.api_base()).trim_end_matches('/');
+        let base = cfg
+            .get("api_base")
+            .and_then(Value::as_str)
+            .unwrap_or(self.api_base())
+            .trim_end_matches('/');
         let url = format!("{base}/responses");
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(reqwest::header::CONTENT_TYPE, "application/json".parse().unwrap());
-        if let Some(token) = &req.token { headers.insert(reqwest::header::AUTHORIZATION, format!("Bearer {token}").parse().map_err(|_| ProviderError::Other("invalid authorization header".into()))?); }
-        if cfg.get("prompt_cache_key").and_then(Value::as_bool).unwrap_or(true) {
-            if let Ok(uuid) = uuid::Uuid::parse_str(&req.session_id) {
-                if let Ok(v) = uuid.to_string().parse() { headers.insert("session_id", v); }
-            }
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        if let Some(token) = &req.token {
+            headers.insert(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {token}")
+                    .parse()
+                    .map_err(|_| ProviderError::Other("invalid authorization header".into()))?,
+            );
+        }
+        if cfg
+            .get("prompt_cache_key")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+            && let Ok(uuid) = uuid::Uuid::parse_str(&req.session_id)
+            && let Ok(v) = uuid.to_string().parse()
+        {
+            headers.insert("session_id", v);
         }
         let body = Self::body(&req);
         if Self::steerable(&req) {
             match Self::send_ws(req.clone(), &url, body.clone(), headers.clone()).await {
                 Ok(v) => return Ok(v),
-                Err(ProviderError::Http { .. }) | Err(ProviderError::StreamFailure { .. }) => {},
+                Err(ProviderError::Http { .. }) | Err(ProviderError::StreamFailure { .. }) => {}
                 Err(e) => {
                     // Fall back before any output is committed. The agent also has a fallback retry path; returning
                     // the original stream error would be correct if HTTP fails too.
-                    if matches!(e, ProviderError::Cancelled) { return Err(e); }
+                    if matches!(e, ProviderError::Cancelled) {
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -364,4 +629,6 @@ impl Provider for ResponsesProvider {
     }
 }
 
-pub fn _plain_for_conversion(v: &Value) -> String { plain(v) }
+pub fn _plain_for_conversion(v: &Value) -> String {
+    plain(v)
+}

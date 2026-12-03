@@ -1,92 +1,237 @@
 use crate::fs_util;
-use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use anyhow::Result;
+use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub struct Snapshots { pub root: PathBuf, pub repo: PathBuf, pub workdir: PathBuf, pub file: PathBuf }
+pub struct Snapshots {
+    pub root: PathBuf,
+    pub repo: PathBuf,
+    pub workdir: PathBuf,
+    pub file: PathBuf,
+}
 
 pub const EXCLUDES: &[&str] = &[
-    ".git/","target/","node_modules/","build/","dist/",".next/","Pods/","DerivedData/",".venv/","venv/","__pycache__/","*.pyc",".mypy_cache/",".pytest_cache/",".ruff_cache/",".tox/",".DS_Store"
+    ".git/",
+    "target/",
+    "node_modules/",
+    "build/",
+    "dist/",
+    ".next/",
+    "Pods/",
+    "DerivedData/",
+    ".venv/",
+    "venv/",
+    "__pycache__/",
+    "*.pyc",
+    ".mypy_cache/",
+    ".pytest_cache/",
+    ".ruff_cache/",
+    ".tox/",
+    ".DS_Store",
 ];
 
 impl Snapshots {
-    pub fn new(session_root:&Path,workdir:&Path)->Result<Self>{
-        let key=format!("{}-{}",workdir.file_name().and_then(|n|n.to_str()).unwrap_or("workdir"),&fs_util::sha256_hex(workdir.to_string_lossy().as_bytes())[..16]);
-        let repo=fs_util::freehand_home().join("snapshots").join(key);
+    pub fn new(session_root: &Path, workdir: &Path) -> Result<Self> {
+        let key = format!(
+            "{}-{}",
+            workdir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("workdir"),
+            &fs_util::sha256_hex(workdir.to_string_lossy().as_bytes())[..16]
+        );
+        let repo = fs_util::freehand_home().join("snapshots").join(key);
         fs::create_dir_all(&repo)?;
-        let file=session_root.join("snapshots.json");
-        Ok(Self{root:session_root.to_path_buf(),repo,workdir:workdir.to_path_buf(),file})
+        let file = session_root.join("snapshots.json");
+        Ok(Self {
+            root: session_root.to_path_buf(),
+            repo,
+            workdir: workdir.to_path_buf(),
+            file,
+        })
     }
-    fn git(&self,args:&[&str])->Result<std::process::Output>{
-        Command::new("git").args(args).current_dir(&self.repo).env("GIT_CONFIG_COUNT","3").env("GIT_CONFIG_KEY_0","core.fsmonitor").env("GIT_CONFIG_VALUE_0","false").env("GIT_CONFIG_KEY_1","core.quotepath").env("GIT_CONFIG_VALUE_1","false").env("GIT_CONFIG_KEY_2","commit.gpgsign").env("GIT_CONFIG_VALUE_2","false").output().with_context(||format!("git {}",args.join(" ")))
-    }
-    fn ensure(&self)->Result<()>{
-        if !self.repo.join("HEAD").exists(){
-            fs::write(self.repo.join("HEAD"),"ref: refs/heads/main\n")?;
-            fs::write(self.repo.join("config"),"[core]\n\tbare = true\n\tfsmonitor = false\n\tquotePath = false\n")?;
+    fn ensure(&self) -> Result<()> {
+        if !self.repo.join("HEAD").exists() {
+            fs::write(self.repo.join("HEAD"), "ref: refs/heads/main\n")?;
+            fs::write(
+                self.repo.join("config"),
+                "[core]\n\tbare = true\n\tfsmonitor = false\n\tquotePath = false\n",
+            )?;
         }
         Ok(())
     }
-    fn write_index(&self)->Result<()>{
+    fn write_index(&self) -> Result<()> {
         self.ensure()?;
-        let excludes=EXCLUDES.iter().map(|x|format!("--exclude={x}")).collect::<Vec<_>>();
-        let mut args=vec!["--git-dir".into(),self.repo.to_string_lossy().into_owned(),"--work-tree".into(),self.workdir.to_string_lossy().into_owned(),"-c".into(),"core.fsmonitor=false".into(),"-c".into(),"core.quotePath=false".into(),"add".into(),"-A".into(),"--force".into(),"--".into(),".".into()];
-        for e in excludes{args.push(e)}
-        let out=Command::new("git").args(&args).current_dir(&self.workdir).output()?;
-        if !out.status.success(){anyhow::bail!(String::from_utf8_lossy(&out.stderr).to_string())}
+        let excludes = EXCLUDES
+            .iter()
+            .map(|x| format!("--exclude={x}"))
+            .collect::<Vec<_>>();
+        let mut args = vec![
+            "--git-dir".into(),
+            self.repo.to_string_lossy().into_owned(),
+            "--work-tree".into(),
+            self.workdir.to_string_lossy().into_owned(),
+            "-c".into(),
+            "core.fsmonitor=false".into(),
+            "-c".into(),
+            "core.quotePath=false".into(),
+            "add".into(),
+            "-A".into(),
+            "--force".into(),
+            "--".into(),
+            ".".into(),
+        ];
+        for e in excludes {
+            args.push(e)
+        }
+        let out = Command::new("git")
+            .args(&args)
+            .current_dir(&self.workdir)
+            .output()?;
+        if !out.status.success() {
+            anyhow::bail!(String::from_utf8_lossy(&out.stderr).to_string())
+        }
         Ok(())
     }
-    pub fn snapshot(&self,label:&str)->Result<Option<String>>{
+    pub fn snapshot(&self, label: &str) -> Result<Option<String>> {
         self.write_index()?;
-        let tree=Command::new("git").args(["--git-dir",&self.repo.to_string_lossy(),"write-tree"]).output()?;
-        if !tree.status.success(){return Ok(None)}
-        let tree=String::from_utf8_lossy(&tree.stdout).trim().to_string();
-        if tree.is_empty(){return Ok(None)}
-        let parent=Command::new("git").args(["--git-dir",&self.repo.to_string_lossy(),"rev-parse","--verify","HEAD"]).output().ok().filter(|o|o.status.success()).map(|o|String::from_utf8_lossy(&o.stdout).trim().to_string());
-        let mut args=vec!["--git-dir".into(),self.repo.to_string_lossy().into_owned(),"commit-tree".into(),tree];
-        if let Some(p)=&parent{args.push("-p".into());args.push(p.clone())}
-        args.extend(["-m".into(),label.into()]);
-        let out=Command::new("git").args(&args).env("GIT_AUTHOR_NAME","freehand").env("GIT_AUTHOR_EMAIL","freehand@localhost").env("GIT_COMMITTER_NAME","freehand").env("GIT_COMMITTER_EMAIL","freehand@localhost").output()?;
-        if !out.status.success(){return Ok(None)}
-        let commit=String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let _=Command::new("git").args(["--git-dir",&self.repo.to_string_lossy(),"update-ref","HEAD",&commit]).output();
-        let mut entries=fs_util::read_json(&self.file)?.unwrap_or_else(||json!([]));
-        if !entries.is_array(){entries=json!([])}
+        let tree = Command::new("git")
+            .args(["--git-dir", &self.repo.to_string_lossy(), "write-tree"])
+            .output()?;
+        if !tree.status.success() {
+            return Ok(None);
+        }
+        let tree = String::from_utf8_lossy(&tree.stdout).trim().to_string();
+        if tree.is_empty() {
+            return Ok(None);
+        }
+        let parent = Command::new("git")
+            .args([
+                "--git-dir",
+                &self.repo.to_string_lossy(),
+                "rev-parse",
+                "--verify",
+                "HEAD",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let mut args = vec![
+            "--git-dir".into(),
+            self.repo.to_string_lossy().into_owned(),
+            "commit-tree".into(),
+            tree,
+        ];
+        if let Some(p) = &parent {
+            args.push("-p".into());
+            args.push(p.clone())
+        }
+        args.extend(["-m".into(), label.into()]);
+        let out = Command::new("git")
+            .args(&args)
+            .env("GIT_AUTHOR_NAME", "freehand")
+            .env("GIT_AUTHOR_EMAIL", "freehand@localhost")
+            .env("GIT_COMMITTER_NAME", "freehand")
+            .env("GIT_COMMITTER_EMAIL", "freehand@localhost")
+            .output()?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let commit = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let _ = Command::new("git")
+            .args([
+                "--git-dir",
+                &self.repo.to_string_lossy(),
+                "update-ref",
+                "HEAD",
+                &commit,
+            ])
+            .output();
+        let mut entries = fs_util::read_json(&self.file)?.unwrap_or_else(|| json!([]));
+        if !entries.is_array() {
+            entries = json!([])
+        }
         entries.as_array_mut().unwrap().push(json!({"commit":commit,"label":label,"time":chrono::Utc::now().to_rfc3339(),"owner":self.root.file_name().and_then(|n|n.to_str()).unwrap_or("")}));
-        fs_util::atomic_write_json(&self.file,&entries)?;
+        fs_util::atomic_write_json(&self.file, &entries)?;
         Ok(Some(commit))
     }
-    pub fn finish(&self,end:Option<String>)->Result<()>{
-        let end=match end{Some(e)=>e,None=>match self.snapshot("finish")?{Some(c)=>c,None=>return Ok(())}};
-        if let Some(mut entries)=fs_util::read_json(&self.file)?{
-            if let Some(last)=entries.as_array_mut().and_then(|a|a.last_mut()){
-                last["end"]=json!(end);last["end_time"]=json!(chrono::Utc::now().to_rfc3339());
-                fs_util::atomic_write_json(&self.file,&entries)?;
-            }
+    pub fn finish(&self, end: Option<String>) -> Result<()> {
+        let end = match end {
+            Some(e) => e,
+            None => match self.snapshot("finish")? {
+                Some(c) => c,
+                None => return Ok(()),
+            },
+        };
+        if let Some(mut entries) = fs_util::read_json(&self.file)?
+            && let Some(last) = entries.as_array_mut().and_then(|a| a.last_mut())
+        {
+            last["end"] = json!(end);
+            last["end_time"] = json!(chrono::Utc::now().to_rfc3339());
+            fs_util::atomic_write_json(&self.file, &entries)?;
         }
         Ok(())
     }
-    pub fn diff(&self)->Result<String>{
-        let entries=fs_util::read_json(&self.file)?.unwrap_or_else(||json!([]));
-        let Some(first)=entries.as_array().and_then(|a|a.first()).and_then(|e|e.get("commit")).and_then(Value::as_str) else{return Ok(String::new())};
+    pub fn diff(&self) -> Result<String> {
+        let entries = fs_util::read_json(&self.file)?.unwrap_or_else(|| json!([]));
+        let Some(first) = entries
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|e| e.get("commit"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(String::new());
+        };
         self.write_index()?;
-        let out=Command::new("git").args(["--git-dir",&self.repo.to_string_lossy(),"--work-tree",&self.workdir.to_string_lossy(),"diff",first,"--"]).output()?;
+        let out = Command::new("git")
+            .args([
+                "--git-dir",
+                &self.repo.to_string_lossy(),
+                "--work-tree",
+                &self.workdir.to_string_lossy(),
+                "diff",
+                first,
+                "--",
+            ])
+            .output()?;
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
-    pub fn undo(&self)->Result<bool>{
-        let entries=fs_util::read_json(&self.file)?.unwrap_or_else(||json!([]));
-        let Some(arr)=entries.as_array() else{return Ok(false)};
-        let Some(last)=arr.last() else{return Ok(false)};
-        let Some(commit)=last.get("commit").and_then(Value::as_str) else{return Ok(false)};
-        let out=Command::new("git").args(["--git-dir",&self.repo.to_string_lossy(),"--work-tree",&self.workdir.to_string_lossy(),"checkout",commit,"--","."]).output()?;
+    pub fn undo(&self) -> Result<bool> {
+        let entries = fs_util::read_json(&self.file)?.unwrap_or_else(|| json!([]));
+        let Some(arr) = entries.as_array() else {
+            return Ok(false);
+        };
+        let Some(last) = arr.last() else {
+            return Ok(false);
+        };
+        let Some(commit) = last.get("commit").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let out = Command::new("git")
+            .args([
+                "--git-dir",
+                &self.repo.to_string_lossy(),
+                "--work-tree",
+                &self.workdir.to_string_lossy(),
+                "checkout",
+                commit,
+                "--",
+                ".",
+            ])
+            .output()?;
         Ok(out.status.success())
     }
 }
 
-pub fn finish_for(root:&Path)->Result<()>{
-    let cfg=crate::session::load_config(root)?;
-    let workdir=cfg.get("workdir").and_then(Value::as_str).unwrap_or(".").to_string();
-    Snapshots::new(root,Path::new(&workdir))?.finish(None)
+pub fn finish_for(root: &Path) -> Result<()> {
+    let cfg = crate::session::load_config(root)?;
+    let workdir = cfg
+        .get("workdir")
+        .and_then(Value::as_str)
+        .unwrap_or(".")
+        .to_string();
+    Snapshots::new(root, Path::new(&workdir))?.finish(None)
 }

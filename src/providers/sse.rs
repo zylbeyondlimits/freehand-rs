@@ -15,26 +15,39 @@ pub struct SseDecoder {
 }
 
 impl Default for SseDecoder {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SseDecoder {
     pub fn new() -> Self {
-        Self { buf: Vec::new(), event: None, data: Vec::new(), bom_checked: false }
+        Self {
+            buf: Vec::new(),
+            event: None,
+            data: Vec::new(),
+            bom_checked: false,
+        }
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
         let mut bytes = bytes;
         if !self.bom_checked {
             self.bom_checked = true;
-            if bytes.starts_with(b"\xef\xbb\xbf") { bytes = &bytes[3..]; }
+            if bytes.starts_with(b"\xef\xbb\xbf") {
+                bytes = &bytes[3..];
+            }
         }
         self.buf.extend_from_slice(bytes);
         let mut events = Vec::new();
         while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
             let mut line = self.buf.drain(..=pos).collect::<Vec<_>>();
-            if line.ends_with(b"\n") { line.pop(); }
-            if line.ends_with(b"\r") { line.pop(); }
+            if line.ends_with(b"\n") {
+                line.pop();
+            }
+            if line.ends_with(b"\r") {
+                line.pop();
+            }
             self.handle_line(&String::from_utf8_lossy(&line), &mut events);
         }
         events
@@ -56,9 +69,13 @@ impl SseDecoder {
             self.flush(events);
             return;
         }
-        if line.starts_with(':') { return; }
+        if line.starts_with(':') {
+            return;
+        }
         let (field, mut value) = line.split_once(':').unwrap_or((line, ""));
-        if let Some(rest) = value.strip_prefix(' ') { value = rest; }
+        if let Some(rest) = value.strip_prefix(' ') {
+            value = rest;
+        }
         match field {
             "event" => self.event = Some(value.to_string()),
             "data" => self.data.push(value.to_string()),
@@ -68,7 +85,10 @@ impl SseDecoder {
 
     fn flush(&mut self, events: &mut Vec<SseEvent>) {
         if !self.data.is_empty() {
-            events.push(SseEvent { event: self.event.take(), data: self.data.join("\n") });
+            events.push(SseEvent {
+                event: self.event.take(),
+                data: self.data.join("\n"),
+            });
             self.data.clear();
         } else {
             self.event = None;
@@ -76,7 +96,10 @@ impl SseDecoder {
     }
 }
 
-pub async fn collect_sse<S, E>(mut stream: S, mut on_event: impl FnMut(SseEvent) -> Result<(), E>) -> Result<(), E>
+pub async fn collect_sse<S, E>(
+    mut stream: S,
+    mut on_event: impl FnMut(SseEvent) -> Result<(), E>,
+) -> Result<(), E>
 where
     S: Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
     E: From<reqwest::Error>,
@@ -85,17 +108,31 @@ where
     let mut dec = SseDecoder::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        for ev in dec.push(&chunk) { on_event(ev)?; }
+        for ev in dec.push(&chunk) {
+            on_event(ev)?;
+        }
     }
-    for ev in dec.finish() { on_event(ev)?; }
+    for ev in dec.finish() {
+        on_event(ev)?;
+    }
     Ok(())
 }
 
 pub fn json_event_data(ev: &SseEvent) -> Option<Value> {
-    if ev.data.trim() == "[DONE]" { return None; }
+    if ev.data.trim() == "[DONE]" {
+        return None;
+    }
     serde_json::from_str(&ev.data).ok()
 }
 
 pub fn is_event_stream(content_type: Option<&str>) -> bool {
-    content_type.map(|v| v.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream")).unwrap_or(false)
+    content_type
+        .map(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("text/event-stream")
+        })
+        .unwrap_or(false)
 }

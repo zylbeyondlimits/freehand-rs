@@ -1,8 +1,8 @@
 use super::sse::{self, SseDecoder};
-use super::{data_url, plain, Provider, ProviderError, ProviderRequest, ANTHROPIC};
+use super::{ANTHROPIC, Provider, ProviderError, ProviderRequest, data_url};
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::OnceLock;
 
 pub struct AnthropicProvider;
@@ -12,10 +12,10 @@ fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| reqwest::Client::builder().build().expect("reqwest client"))
 }
 
-const NO_ADAPTIVE_THINKING: &[&str] = &["claude-haiku-4-5","claude-sonnet-4-5","claude-opus-4-5"];
+const NO_ADAPTIVE_THINKING: &[&str] = &["claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5"];
 
 fn adaptive(model: &str) -> bool {
-    let low=model.to_ascii_lowercase();
+    let low = model.to_ascii_lowercase();
     low.starts_with("claude-") && !NO_ADAPTIVE_THINKING.iter().any(|x| low.starts_with(x))
 }
 
@@ -24,37 +24,62 @@ fn max_tokens(model: &str) -> u64 {
 }
 
 fn effort_supported(model: &str, effort: &str) -> bool {
-    if matches!(effort,"none"|"off") { return true; }
-    model.to_ascii_lowercase().starts_with("claude-opus-4-6") || !model.to_ascii_lowercase().contains("opus-4-6")
+    if matches!(effort, "none" | "off") {
+        return true;
+    }
+    model.to_ascii_lowercase().starts_with("claude-opus-4-6")
+        || !model.to_ascii_lowercase().contains("opus-4-6")
 }
 
 impl AnthropicProvider {
     fn unsigned(b: &Value) -> bool {
         match b.get("type").and_then(Value::as_str) {
-            Some("thinking") => b.get("signature").and_then(Value::as_str).is_none_or(str::is_empty),
-            Some("redacted_thinking") => b.get("data").and_then(Value::as_str).is_none_or(str::is_empty),
+            Some("thinking") => b
+                .get("signature")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty),
+            Some("redacted_thinking") => b
+                .get("data")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty),
             _ => false,
         }
     }
 
     pub fn sendable(items: &[Value]) -> Vec<Value> {
-        let mut out=Vec::new();
+        let mut out = Vec::new();
         for it in items {
-            let mut x=it.clone();
-            if x.get("type").and_then(Value::as_str)==Some("reasoning") { continue; }
-            if let Some(content)=x.get_mut("content").and_then(Value::as_array_mut) {
-                content.retain(|b| !Self::unsigned(b) && !(b.get("type").and_then(Value::as_str)==Some("text") && b.get("text").and_then(Value::as_str).is_some_and(str::is_empty)));
+            let mut x = it.clone();
+            if x.get("type").and_then(Value::as_str) == Some("reasoning") {
+                continue;
             }
-            let empty=x.get("content").and_then(Value::as_array).is_some_and(|a|a.is_empty());
-            if !empty { out.push(x); }
+            if let Some(content) = x.get_mut("content").and_then(Value::as_array_mut) {
+                content.retain(|b| {
+                    !Self::unsigned(b)
+                        && !(b.get("type").and_then(Value::as_str) == Some("text")
+                            && b.get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(str::is_empty))
+                });
+            }
+            let empty = x
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.is_empty());
+            if !empty {
+                out.push(x);
+            }
         }
         out
     }
 
     pub fn body(req: &ProviderRequest) -> Value {
-        let cfg=&req.cfg;
-        let model=cfg.get("model").and_then(Value::as_str).unwrap_or("claude-opus-5-5");
-        let mut body=json!({
+        let cfg = &req.cfg;
+        let model = cfg
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("claude-opus-5-5");
+        let mut body = json!({
             "model": model,
             "max_tokens": cfg.get("max_output_tokens").and_then(Value::as_u64).unwrap_or_else(||max_tokens(model)),
             "system": [{"type":"text","text":req.prompt,"cache_control":{"type":"ephemeral"}}],
@@ -62,41 +87,71 @@ impl AnthropicProvider {
             "stream": cfg.get("stream").and_then(Value::as_bool).unwrap_or(true),
         });
         if !req.tools.is_empty() {
-            let mut tools=Vec::new();
+            let mut tools = Vec::new();
             for t in &req.tools {
-                let mut x=json!({"name":t.get("name").cloned().unwrap_or(Value::Null),"description":t.get("description").cloned().unwrap_or(Value::Null),"input_schema":t.get("parameters").cloned().unwrap_or_else(||json!({"type":"object","properties":{}})),"cache_control":{"type":"ephemeral"}});
-                if let Some(obj)=x.as_object_mut() { obj.retain(|_,v|!v.is_null()); }
+                let mut x = json!({"name":t.get("name").cloned().unwrap_or(Value::Null),"description":t.get("description").cloned().unwrap_or(Value::Null),"input_schema":t.get("parameters").cloned().unwrap_or_else(||json!({"type":"object","properties":{}})),"cache_control":{"type":"ephemeral"}});
+                if let Some(obj) = x.as_object_mut() {
+                    obj.retain(|_, v| !v.is_null());
+                }
                 tools.push(x);
             }
-            body["tools"]=json!(tools);
-            if cfg.get("parallel_tool_calls").and_then(Value::as_bool)==Some(false) {
-                body["tool_choice"]=json!({"type":"auto","disable_parallel_tool_use":true});
+            body["tools"] = json!(tools);
+            if cfg.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false) {
+                body["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
             }
         }
         if adaptive(model) {
-            let effort=cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("high");
-            body["thinking"]=json!({"type":"adaptive","display":"summarized"});
-            if effort_supported(model, effort) && !matches!(effort,"none"|"off") { body["output_config"]=json!({"effort":effort}); }
-            else if matches!(effort,"none"|"off") { body["output_config"]=json!({"effort":"low"}); }
+            let effort = cfg
+                .get("reasoning_effort")
+                .and_then(Value::as_str)
+                .unwrap_or("high");
+            body["thinking"] = json!({"type":"adaptive","display":"summarized"});
+            if effort_supported(model, effort) && !matches!(effort, "none" | "off") {
+                body["output_config"] = json!({"effort":effort});
+            } else if matches!(effort, "none" | "off") {
+                body["output_config"] = json!({"effort":"low"});
+            }
         } else {
-            if let Some(e)=cfg.get("reasoning_effort").and_then(Value::as_str).filter(|e|!matches!(*e,"none"|"off")) {
-                let budget=if e=="low" {2048} else if e=="medium" {8192} else {16384};
-                body["thinking"]=json!({"type":"enabled","budget_tokens":budget});
+            if let Some(e) = cfg
+                .get("reasoning_effort")
+                .and_then(Value::as_str)
+                .filter(|e| !matches!(*e, "none" | "off"))
+            {
+                let budget = if e == "low" {
+                    2048
+                } else if e == "medium" {
+                    8192
+                } else {
+                    16384
+                };
+                body["thinking"] = json!({"type":"enabled","budget_tokens":budget});
             }
         }
-        if let Some(extra)=cfg.get("request_extra").and_then(Value::as_object) { for (k,v) in extra { body[k]=v.clone(); } }
+        if let Some(extra) = cfg.get("request_extra").and_then(Value::as_object) {
+            for (k, v) in extra {
+                body[k] = v.clone();
+            }
+        }
         body
     }
 }
 
 #[async_trait]
 impl Provider for AnthropicProvider {
-    fn name(&self)->&'static str{ANTHROPIC}
-    fn api_base(&self)->&'static str{"https://api.anthropic.com"}
-    fn api_key_env(&self)->&'static str{"ANTHROPIC_API_KEY"}
-    fn image_part(&self)->&'static str{"an image block"}
+    fn name(&self) -> &'static str {
+        ANTHROPIC
+    }
+    fn api_base(&self) -> &'static str {
+        "https://api.anthropic.com"
+    }
+    fn api_key_env(&self) -> &'static str {
+        "ANTHROPIC_API_KEY"
+    }
+    fn image_part(&self) -> &'static str {
+        "an image block"
+    }
 
-    fn user(&self,parts:&[Value])->Value{
+    fn user(&self, parts: &[Value]) -> Value {
         let content=parts.iter().map(|p|match p.get("type").and_then(Value::as_str){
             Some("input_text")=>json!({"type":"text","text":p.get("text").cloned().unwrap_or(Value::Null)}),
             Some("input_image")=>{
@@ -108,146 +163,388 @@ impl Provider for AnthropicProvider {
         }).collect::<Vec<_>>();
         json!({"role":"user","content":content})
     }
-    fn note(&self,text:&str)->Value{json!({"role":"system","content":[{"type":"text","text":text}]})}
-    fn add_note(&self,items:&mut Vec<Value>,text:&str){
-        let n=items.len();
-        if n>0 && items[n-1].get("role").and_then(Value::as_str)==Some("user") {
-            items.push(json!({"role":"system","content":[{"type":"text","text":text}]}));
-        } else { items.push(json!({"role":"user","content":[{"type":"text","text":text}]})); }
+    fn note(&self, text: &str) -> Value {
+        json!({"role":"system","content":[{"type":"text","text":text}]})
     }
-    fn tool_result(&self,call_id:&str,output:&str)->Value{json!({"role":"user","content":[{"type":"tool_result","tool_use_id":call_id,"content":output}]})}
+    fn add_note(&self, items: &mut Vec<Value>, text: &str) {
+        let n = items.len();
+        if n > 0 && items[n - 1].get("role").and_then(Value::as_str) == Some("user") {
+            items.push(json!({"role":"system","content":[{"type":"text","text":text}]}));
+        } else {
+            items.push(json!({"role":"user","content":[{"type":"text","text":text}]}));
+        }
+    }
+    fn tool_result(&self, call_id: &str, output: &str) -> Value {
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":call_id,"content":output}]})
+    }
 
-    fn pair_calls(&self,items:&mut Vec<Value>,text:&str)->usize{
-        let answered:std::collections::HashSet<String>=items.iter().flat_map(|i|i.get("content").and_then(Value::as_array).cloned().unwrap_or_default()).filter(|b|b.get("type").and_then(Value::as_str)==Some("tool_result")).filter_map(|b|b.get("tool_use_id").and_then(Value::as_str).map(str::to_string)).collect();
-        let mut out=Vec::new();let mut pending=Vec::new();let mut added=0;
-        for it in items.iter().chain([&Value::Null]){
-            let has_tool_result=!it.is_null() && it.get("content").and_then(Value::as_array).is_some_and(|a|a.iter().any(|b|b.get("type").and_then(Value::as_str)==Some("tool_result")));
+    fn pair_calls(&self, items: &mut Vec<Value>, text: &str) -> usize {
+        let answered: std::collections::HashSet<String> = items
+            .iter()
+            .flat_map(|i| {
+                i.get("content")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+            .filter_map(|b| {
+                b.get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut pending = Vec::new();
+        let mut added = 0;
+        for it in items.iter().chain([&Value::Null]) {
+            let has_tool_result = !it.is_null()
+                && it
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| {
+                        a.iter()
+                            .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                    });
             if !pending.is_empty() && !has_tool_result {
-                let blocks=pending.drain(..).map(|c:String|json!({"type":"tool_result","tool_use_id":c,"content":text})).collect::<Vec<_>>();
-                added+=blocks.len();out.push(json!({"role":"user","content":blocks}));
+                let blocks = pending
+                    .drain(..)
+                    .map(|c: String| json!({"type":"tool_result","tool_use_id":c,"content":text}))
+                    .collect::<Vec<_>>();
+                added += blocks.len();
+                out.push(json!({"role":"user","content":blocks}));
             }
-            if !it.is_null(){out.push(it.clone());}
-            if let Some(arr)=it.get("content").and_then(Value::as_array){
-                for b in arr { if b.get("type").and_then(Value::as_str)==Some("tool_use") { if let Some(id)=b.get("id").and_then(Value::as_str) { if !answered.contains(id) { pending.push(id.to_string()); } } } }
+            if !it.is_null() {
+                out.push(it.clone());
+            }
+            if let Some(arr) = it.get("content").and_then(Value::as_array) {
+                for b in arr {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                        && let Some(id) = b.get("id").and_then(Value::as_str)
+                        && !answered.contains(id)
+                    {
+                        pending.push(id.to_string());
+                    }
+                }
             }
         }
-        *items=out;added
+        *items = out;
+        added
     }
 
-    fn digest(&self,resp:&Value,keep_reasoning:bool)->super::Digest{
-        let mut kept=Vec::new();let mut text=String::new();
-        for b in resp.get("content").and_then(Value::as_array).cloned().unwrap_or_default(){
-            match b.get("type").and_then(Value::as_str){
-                Some("text")=>text+=b.get("text").and_then(Value::as_str).unwrap_or(""),
-                Some("thinking")|Some("redacted_thinking") if !keep_reasoning=>continue,
-                _=>{}
+    fn digest(&self, resp: &Value, keep_reasoning: bool) -> super::Digest {
+        let mut kept = Vec::new();
+        let mut text = String::new();
+        for b in resp
+            .get("content")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
+            match b.get("type").and_then(Value::as_str) {
+                Some("text") => text += b.get("text").and_then(Value::as_str).unwrap_or(""),
+                Some("thinking") | Some("redacted_thinking") if !keep_reasoning => continue,
+                _ => {}
             }
             kept.push(b);
         }
         let calls=resp.get("content").and_then(Value::as_array).cloned().unwrap_or_default().into_iter().filter(|b|b.get("type").and_then(Value::as_str)==Some("tool_use")).map(|b|json!({"call_id":b.get("id").cloned().unwrap_or(Value::Null),"name":b.get("name").cloned().unwrap_or(Value::Null),"arguments":serde_json::to_string(b.get("input").unwrap_or(&json!({}))).unwrap_or_else(|_|"{}".into())})).collect();
-        (vec![json!({"role":"assistant","content":kept})],calls,text)
+        (
+            vec![json!({"role":"assistant","content":kept})],
+            calls,
+            text,
+        )
     }
 
-    fn open_calls(&self,items:&[Value])->Vec<String>{
-        let mut answered=std::collections::HashSet::new();let mut calls=Vec::new();
+    fn open_calls(&self, items: &[Value]) -> Vec<String> {
+        let mut answered = std::collections::HashSet::new();
+        let mut calls = Vec::new();
         for it in items {
-            for b in it.get("content").and_then(Value::as_array).cloned().unwrap_or_default(){
-                match b.get("type").and_then(Value::as_str){
-                    Some("tool_use")=>if let Some(id)=b.get("id").and_then(Value::as_str){calls.push(id.to_string())},
-                    Some("tool_result")=>if let Some(id)=b.get("tool_use_id").and_then(Value::as_str){answered.insert(id.to_string());},
-                    _=>{}
+            for b in it
+                .get("content")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+            {
+                match b.get("type").and_then(Value::as_str) {
+                    Some("tool_use") => {
+                        if let Some(id) = b.get("id").and_then(Value::as_str) {
+                            calls.push(id.to_string())
+                        }
+                    }
+                    Some("tool_result") => {
+                        if let Some(id) = b.get("tool_use_id").and_then(Value::as_str) {
+                            answered.insert(id.to_string());
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        calls.into_iter().filter(|id|!answered.contains(id)).collect()
+        calls
+            .into_iter()
+            .filter(|id| !answered.contains(id))
+            .collect()
     }
 
-    fn strip_images(&self,items:&mut [Value])->usize{
-        let mut n=0;
+    fn strip_images(&self, items: &mut [Value]) -> usize {
+        let mut n = 0;
         for it in items {
-            if let Some(arr)=it.get_mut("content").and_then(Value::as_array_mut){
-                for b in arr { if b.get("type").and_then(Value::as_str)==Some("image") {*b=json!({"type":"text","text":super::IMAGE_REMOVED});n+=1;} }
-            }
-        }
-        n
-    }
-
-    fn strip_reasoning(&self,items:&mut Vec<Value>)->usize{
-        let mut n=0;
-        for it in items {
-            if let Some(arr)=it.get_mut("content").and_then(Value::as_array_mut){
-                let before=arr.len();
-                arr.retain(|b|!matches!(b.get("type").and_then(Value::as_str),Some("thinking"|"redacted_thinking")));
-                n+=before-arr.len();
-            }
-        }
-        n
-    }
-
-    async fn send(&self,req:ProviderRequest)->Result<Value,ProviderError>{
-        let cfg=req.cfg.clone();
-        let base=cfg.get("api_base").and_then(Value::as_str).unwrap_or(self.api_base()).trim_end_matches('/');
-        let url=format!("{base}/v1/messages");
-        let body=Self::body(&req);
-        req.record_request(&body,"messages",Some(vec![body.get("system").and_then(Value::as_array).map(|_|0).unwrap_or(0)]));
-        let mut headers=reqwest::header::HeaderMap::new();
-        headers.insert(reqwest::header::CONTENT_TYPE,"application/json".parse().unwrap());
-        headers.insert("anthropic-version","2023-06-01".parse().unwrap());
-        if let Some(token)=&req.token { headers.insert("x-api-key",token.parse().map_err(|_|ProviderError::Other("invalid API key header".into()))?); }
-        let response=client().post(&url).headers(headers).json(&body).send().await.map_err(|e|if req.cancel.is_cancelled(){ProviderError::Cancelled}else{ProviderError::Network(e.to_string())})?;
-        let status=response.status();
-        if !status.is_success(){
-            let retry_after=super::retry_after(response.headers());
-            let body=response.text().await.unwrap_or_default();
-            return Err(ProviderError::Http{status:status.as_u16(),body,retry_after});
-        }
-        let ctype=response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).map(str::to_string);
-        if sse::is_event_stream(ctype.as_deref()){
-            let mut blocks:Vec<Value>=Vec::new();let mut active:usize=0;let mut jsonbuf=String::new();let mut usage=None;let mut stop=None;let mut saw=false;
-            let mut dec=SseDecoder::new();let mut stream=response.bytes_stream();
-            while let Some(chunk)=stream.next().await{
-                if req.cancel.is_cancelled(){return Err(ProviderError::Cancelled);}
-                let chunk=chunk.map_err(|e|ProviderError::Network(e.to_string()))?;
-                for ev in dec.push(&chunk){
-                    let Some(d)=sse::json_event_data(&ev) else{continue};saw=true;
-                    let kind=d.get("type").and_then(Value::as_str).unwrap_or("");
-                    req.emit(kind,d.clone());
-                    match kind{
-                        "content_block_start"=>{active=d.get("index").and_then(Value::as_u64).unwrap_or(blocks.len() as u64) as usize;jsonbuf.clear();if let Some(b)=d.get("content_block").cloned(){while blocks.len()<=active{blocks.push(json!(null));}blocks[active]=b;}},
-                        "content_block_delta"=>{if let Some(delta)=d.get("delta"){
-                            match delta.get("type").and_then(Value::as_str){
-                                Some("text_delta")=>{if let Some(t)=delta.get("text").and_then(Value::as_str){if let Some(b)=blocks.get_mut(active){b["text"]=json!(format!("{}{}",b.get("text").and_then(Value::as_str).unwrap_or(""),t));}}},
-                                Some("thinking_delta")=>{if let Some(t)=delta.get("thinking").and_then(Value::as_str){if let Some(b)=blocks.get_mut(active){b["thinking"]=json!(format!("{}{}",b.get("thinking").and_then(Value::as_str).unwrap_or(""),t));}}},
-                                Some("input_json_delta")=>jsonbuf.push_str(delta.get("partial_json").and_then(Value::as_str).unwrap_or("")),
-                                Some("signature_delta")=>{if let Some(s)=delta.get("signature").and_then(Value::as_str){if let Some(b)=blocks.get_mut(active){b["signature"]=json!(s);}}},
-                                _=>{}
-                            }
-                        }},
-                        "content_block_stop"=>{if let Some(b)=blocks.get_mut(active){
-                            if b.get("type").and_then(Value::as_str)==Some("tool_use"){
-                                b["input"]=serde_json::from_str(&jsonbuf).unwrap_or_else(|_|json!({}));
-                            }
-                        } jsonbuf.clear();},
-                        "message_delta"=>{if let Some(u)=d.get("usage").cloned(){usage=Some(u)}if let Some(s)=d.get("delta").and_then(|x|x.get("stop_reason")).and_then(Value::as_str){stop=Some(s.to_string());}},
-                        "message_stop"=>break,
-                        "error"=>return Err(ProviderError::StreamFailure{code:d.get("error").and_then(|e|e.get("type")).and_then(Value::as_str).map(str::to_string),body:d.to_string(),retry_after:None}),
-                        _=>{}
+            if let Some(arr) = it.get_mut("content").and_then(Value::as_array_mut) {
+                for b in arr {
+                    if b.get("type").and_then(Value::as_str) == Some("image") {
+                        *b = json!({"type":"text","text":super::IMAGE_REMOVED});
+                        n += 1;
                     }
                 }
-                if stop.is_some(){break;}
             }
-            if !saw||stop.is_none(){return Err(ProviderError::StreamInterrupted("the stream ended before message_stop".into()));}
-            blocks.retain(|b|!b.is_null());
-            let mut out=json!({"status":if stop.as_deref()==Some("max_tokens"){"incomplete"}else{"completed"},"content":blocks,"model":req.cfg.get("model").cloned().unwrap_or(Value::Null),"stop_reason":stop});
-            if let Some(u)=usage{out["usage"]=u;}
+        }
+        n
+    }
+
+    fn strip_reasoning(&self, items: &mut Vec<Value>) -> usize {
+        let mut n = 0;
+        for it in items {
+            if let Some(arr) = it.get_mut("content").and_then(Value::as_array_mut) {
+                let before = arr.len();
+                arr.retain(|b| {
+                    !matches!(
+                        b.get("type").and_then(Value::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                });
+                n += before - arr.len();
+            }
+        }
+        n
+    }
+
+    async fn send(&self, req: ProviderRequest) -> Result<Value, ProviderError> {
+        let cfg = req.cfg.clone();
+        let base = cfg
+            .get("api_base")
+            .and_then(Value::as_str)
+            .unwrap_or(self.api_base())
+            .trim_end_matches('/');
+        let url = format!("{base}/v1/messages");
+        let body = Self::body(&req);
+        req.record_request(
+            &body,
+            "messages",
+            Some(vec![
+                body.get("system")
+                    .and_then(Value::as_array)
+                    .map(|_| 0)
+                    .unwrap_or(0),
+            ]),
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+        if let Some(token) = &req.token {
+            headers.insert(
+                "x-api-key",
+                token
+                    .parse()
+                    .map_err(|_| ProviderError::Other("invalid API key header".into()))?,
+            );
+        }
+        let response = client()
+            .post(&url)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                if req.cancel.is_cancelled() {
+                    ProviderError::Cancelled
+                } else {
+                    ProviderError::Network(e.to_string())
+                }
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let retry_after = super::retry_after(response.headers());
+            let body = response.text().await.unwrap_or_default();
+            return Err(ProviderError::Http {
+                status: status.as_u16(),
+                body,
+                retry_after,
+            });
+        }
+        let ctype = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        if sse::is_event_stream(ctype.as_deref()) {
+            let mut blocks: Vec<Value> = Vec::new();
+            let mut active: usize = 0;
+            let mut jsonbuf = String::new();
+            let mut usage = None;
+            let mut stop = None;
+            let mut saw = false;
+            let mut dec = SseDecoder::new();
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                if req.cancel.is_cancelled() {
+                    return Err(ProviderError::Cancelled);
+                }
+                let chunk = chunk.map_err(|e| ProviderError::Network(e.to_string()))?;
+                for ev in dec.push(&chunk) {
+                    let Some(d) = sse::json_event_data(&ev) else {
+                        continue;
+                    };
+                    saw = true;
+                    let kind = d.get("type").and_then(Value::as_str).unwrap_or("");
+                    req.emit(kind, d.clone());
+                    match kind {
+                        "content_block_start" => {
+                            active = d
+                                .get("index")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(blocks.len() as u64)
+                                as usize;
+                            jsonbuf.clear();
+                            if let Some(b) = d.get("content_block").cloned() {
+                                while blocks.len() <= active {
+                                    blocks.push(json!(null));
+                                }
+                                blocks[active] = b;
+                            }
+                        }
+                        "content_block_delta" => {
+                            if let Some(delta) = d.get("delta") {
+                                match delta.get("type").and_then(Value::as_str) {
+                                    Some("text_delta") => {
+                                        if let Some(t) = delta.get("text").and_then(Value::as_str)
+                                            && let Some(b) = blocks.get_mut(active)
+                                        {
+                                            b["text"] = json!(format!(
+                                                "{}{}",
+                                                b.get("text").and_then(Value::as_str).unwrap_or(""),
+                                                t
+                                            ));
+                                        }
+                                    }
+                                    Some("thinking_delta") => {
+                                        if let Some(t) =
+                                            delta.get("thinking").and_then(Value::as_str)
+                                            && let Some(b) = blocks.get_mut(active)
+                                        {
+                                            b["thinking"] = json!(format!(
+                                                "{}{}",
+                                                b.get("thinking")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or(""),
+                                                t
+                                            ));
+                                        }
+                                    }
+                                    Some("input_json_delta") => jsonbuf.push_str(
+                                        delta
+                                            .get("partial_json")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or(""),
+                                    ),
+                                    Some("signature_delta") => {
+                                        if let Some(s) =
+                                            delta.get("signature").and_then(Value::as_str)
+                                            && let Some(b) = blocks.get_mut(active)
+                                        {
+                                            b["signature"] = json!(s);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "content_block_stop" => {
+                            if let Some(b) = blocks.get_mut(active)
+                                && b.get("type").and_then(Value::as_str) == Some("tool_use")
+                            {
+                                b["input"] =
+                                    serde_json::from_str(&jsonbuf).unwrap_or_else(|_| json!({}));
+                            }
+                            jsonbuf.clear();
+                        }
+                        "message_delta" => {
+                            if let Some(u) = d.get("usage").cloned() {
+                                usage = Some(u)
+                            }
+                            if let Some(s) = d
+                                .get("delta")
+                                .and_then(|x| x.get("stop_reason"))
+                                .and_then(Value::as_str)
+                            {
+                                stop = Some(s.to_string());
+                            }
+                        }
+                        "message_stop" => break,
+                        "error" => {
+                            return Err(ProviderError::StreamFailure {
+                                code: d
+                                    .get("error")
+                                    .and_then(|e| e.get("type"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                                body: d.to_string(),
+                                retry_after: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                if stop.is_some() {
+                    break;
+                }
+            }
+            if !saw || stop.is_none() {
+                return Err(ProviderError::StreamInterrupted(
+                    "the stream ended before message_stop".into(),
+                ));
+            }
+            blocks.retain(|b| !b.is_null());
+            let mut out = json!({"status":if stop.as_deref()==Some("max_tokens"){"incomplete"}else{"completed"},"content":blocks,"model":req.cfg.get("model").cloned().unwrap_or(Value::Null),"stop_reason":stop});
+            if let Some(u) = usage {
+                out["usage"] = u;
+            }
             return Ok(out);
         }
-        let text=response.text().await.map_err(|e|ProviderError::Network(e.to_string()))?;
-        let raw:Value=serde_json::from_str(&text).map_err(|e|ProviderError::StreamInterrupted(format!("the API returned a response that could not be parsed ({e})")))?;
-        if raw.get("error").is_some(){return Err(ProviderError::StreamFailure{code:raw.get("error").and_then(|e|e.get("type")).and_then(Value::as_str).map(str::to_string),body:text,retry_after:None});}
-        let mut out=raw;
-        let stop=out.get("stop_reason").and_then(Value::as_str).unwrap_or("end_turn").to_string();
-        out["status"]=json!(if stop=="max_tokens"{"incomplete"}else{"completed"});
+        let text = response
+            .text()
+            .await
+            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        let raw: Value = serde_json::from_str(&text).map_err(|e| {
+            ProviderError::StreamInterrupted(format!(
+                "the API returned a response that could not be parsed ({e})"
+            ))
+        })?;
+        if raw.get("error").is_some() {
+            return Err(ProviderError::StreamFailure {
+                code: raw
+                    .get("error")
+                    .and_then(|e| e.get("type"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                body: text,
+                retry_after: None,
+            });
+        }
+        let mut out = raw;
+        let stop = out
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("end_turn")
+            .to_string();
+        out["status"] = json!(if stop == "max_tokens" {
+            "incomplete"
+        } else {
+            "completed"
+        });
         Ok(out)
     }
 }

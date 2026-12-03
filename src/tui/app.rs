@@ -70,7 +70,8 @@ fn install_panic_hook() {
             out,
             DisableBracketedPaste,
             DisableMouseCapture,
-            LeaveAlternateScreen
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
         );
         old(info);
     }));
@@ -728,6 +729,8 @@ fn open_editor_text(path: &Path, initial: &str) -> Result<String> {
 
 pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     install_panic_hook();
+    let _session_guard = crate::session::lock(root)
+        .map_err(|e| anyhow::anyhow!("session is already in use: {e}"))?;
     let mut guard = TerminalGuard::new(mouse)?;
     let theme = theme::detect_nonblocking();
     let mut events = EventStream::new();
@@ -744,6 +747,12 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
     });
     let mut files = Vec::new();
     let mut input = Input::default();
+    let history_path = crate::fs_util::freehand_home().join("history");
+    let history_before: Vec<String> = std::fs::read_to_string(&history_path)
+        .ok()
+        .map(|h| h.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    input.history = history_before.clone();
     if crate::config::load_settings()
         .get("editor_mode")
         .and_then(Value::as_str)
@@ -1247,6 +1256,21 @@ pub async fn run_interactive(root: &Path, mouse: bool) -> Result<()> {
             _ = tokio::time::sleep(Duration::from_millis(250)), if running => {}
         }
     }
+    // Merge this session's new entries into the shared history file, bounded like the input.
+    // input.history starts as a copy of the persisted file and only grows by pushes,
+    // so everything past the original length is this session's contribution.
+    let mut merged = history_before;
+    for entry in input.history.iter().skip(merged.len()) {
+        if !entry.trim().is_empty() {
+            merged.push(entry.clone());
+        }
+    }
+    let keep = merged.len().saturating_sub(1000);
+    let body = merged[keep..].join("\n");
+    if !body.is_empty() {
+        let _ =
+            crate::fs_util::atomic_write_bytes(&history_path, format!("{body}\n").as_bytes(), None);
+    }
     Ok(())
 }
 
@@ -1262,9 +1286,18 @@ async fn run_bang(cmd: &str, root: &Path) -> String {
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    match crate::bash::execute(cmd, 120, &cwd, &output_path, env, None) {
-        Ok(o) => format!("{}[exit {}]", o.output, o.exit_code),
-        Err(e) => format!("[shell error] {e}"),
+    let command = cmd.to_string();
+    let path = output_path.clone();
+    // Shell escapes run unbounded shell code; never block the event loop on them.
+    let result = tokio::task::spawn_blocking(move || {
+        crate::bash::execute(&command, 120, &cwd, &path, env, None)
+    })
+    .await;
+    let _ = std::fs::remove_file(&output_path);
+    match result {
+        Ok(Ok(o)) => format!("{}[exit {}]", o.output, o.exit_code),
+        Ok(Err(e)) => format!("[shell error] {e}"),
+        Err(e) => format!("[shell task error] {e}"),
     }
 }
 
@@ -1490,6 +1523,7 @@ async fn handle_command(
                 !*mouse_enabled
             };
             *mouse_enabled = on;
+            guard.mouse = on;
             let _ = crate::config::save_setting("mouse", json!(on));
             if on {
                 let _ = execute!(io::stdout(), EnableMouseCapture);

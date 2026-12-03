@@ -391,7 +391,10 @@ impl ResponsesProvider {
                     if req.cancel.is_cancelled() { let _ = socket.close(None).await; return Err(ProviderError::Cancelled); }
                     let msg = msg.map_err(|e| ProviderError::Network(e.to_string()))?;
                     let text = match msg { Message::Text(t) => t.to_string(), Message::Close(_) => return Err(ProviderError::StreamInterrupted("the WebSocket closed before the response finished".into())), _ => continue };
-                    let Ok(d) = serde_json::from_str::<Value>(&text) else { continue };
+                    let Ok(d) = serde_json::from_str::<Value>(&text) else {
+                        let _ = socket.close(None).await;
+                        return Err(ProviderError::StreamInterrupted("the WebSocket sent invalid JSON".into()));
+                    };
                     let kind = d.get("type").and_then(Value::as_str).unwrap_or("");
                     buffered_events.push((kind.to_string(), d.clone()));
                     match kind {
